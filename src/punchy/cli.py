@@ -9,11 +9,15 @@ import json
 import logging
 import socket
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import __version__, netinfo, portmap, stun
 from .config import DEFAULT_STUN
+from .errors import PunchyError
 from .methods import METHODS
+
+if TYPE_CHECKING:
+    from .link import Link
 
 
 def _p(*a: Any) -> None:
@@ -123,6 +127,23 @@ def methods(args: argparse.Namespace) -> int:
     return 0
 
 
+async def speed_report(link: Link) -> list[str]:
+    """Run the shared speed test (both peers get the same result) and return the lines
+    ``punchy chat`` prints: the top 5 methods, then the one the link picked."""
+    try:
+        await link.test_methods()
+    except PunchyError as e:
+        return [f"speed test failed: {e}", f"using {link.path}"]
+    lines = ["\ntop 5 methods:", f"  {'#':<3}{'method':<14} {'latency':>10} {'throughput':>14}  transport"]
+    for i, r in enumerate(link.top(5), 1):
+        lat = f"{r.latency_ms:.2f} ms" if r.latency_ms is not None else "?"
+        tp = f"{r.throughput_mbps:.1f} Mbit/s" if r.throughput_mbps is not None else "not measured"
+        lines.append(f"  {i:<3}{r.method:<14} {lat:>10} {tp:>14}  {r.transport}/{r.reliable}")
+    p = link.path
+    lines.append(f"\npicked {p.method} ({p.transport} {p.local} -> {p.remote})" if p else "\nno path picked")
+    return lines
+
+
 async def chat(args: argparse.Namespace) -> int:
     """Swap offers by copy-paste, connect, then pipe stdin lines to the peer."""
     from .link import Link
@@ -138,7 +159,11 @@ async def chat(args: argparse.Namespace) -> int:
     loop = asyncio.get_running_loop()
     remote = (await loop.run_in_executor(None, sys.stdin.readline)).strip()
     await link.connect(remote)
-    _p(f"\nconnected over {link.path}; codes {link.sas} (compare with the peer)")
+    _p(f"\nconnected; codes {link.sas} (compare with the peer)")
+    _p("speed testing every working method...")
+    for line in await speed_report(link):
+        _p(line)
+    _p("\nchat started; type /top to test again")
 
     async def reader() -> None:
         async for msg in link:
@@ -151,10 +176,8 @@ async def chat(args: argparse.Namespace) -> int:
             if not line:
                 break
             if line.strip() == "/top":
-                if link.agent.keys and link.agent.keys.controlling:
-                    await link.test_methods()
-                for row in link.top(5):
-                    _p(f"  {row}")
+                for out in await speed_report(link):
+                    _p(out)
                 continue
             await link.send(line.rstrip("\n").encode())
     finally:
@@ -205,7 +228,9 @@ def main(argv: list[str] | None = None) -> int:
     m = sub.add_parser("methods", help="list every connection method")
     m.add_argument("--catalogue", action="store_true", help="also print the link-probe catalogue")
 
-    c = sub.add_parser("chat", help="swap offers by copy-paste and chat (type /top for the fastest methods)")
+    c = sub.add_parser(
+        "chat", help="swap offers by copy-paste, show the top 5 methods and the pick, then chat (/top tests again)"
+    )
     c.add_argument("--psk", help="pre-shared key both sides type")
     c.add_argument("--no-public-stun", action="store_true")
 

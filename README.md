@@ -32,7 +32,7 @@ pip install punchy
 punchy chat
 ```
 
-Each side prints an offer string. Paste each into the other terminal, and the chat connects (type `/top` to see the fastest methods).
+Each side prints an offer string. Paste each into the other terminal, and the link connects. Both sides then run one shared speed test and print the same table of the top 5 methods (latency, throughput, transport) and the method the link picked, and the chat starts (type `/top` to test again).
 
 The same flow in your own code:
 
@@ -267,7 +267,7 @@ With a live channel, use `link = await punchy.connect(signaling, **options)`. Ca
 punchy doctor                 # interfaces, NAT type, router support (NAT-PMP, PCP, UPnP), likely methods
 punchy doctor --no-public-stun --json
 punchy methods --catalogue    # every method, and the link-probe catalogue
-punchy chat                   # swap offers by copy-paste, then chat; /top shows the fastest methods
+punchy chat                   # swap offers by copy-paste, print the top 5 methods and the pick, then chat
 punchy rendezvous --port 7600 # signaling server (plus a STUN responder on the same UDP port)
 punchy relay --port 7601      # self-hosted relay for peers that opt in with relays=[...]
 punchy bench                  # loopback benchmark

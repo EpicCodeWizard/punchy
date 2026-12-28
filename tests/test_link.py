@@ -307,5 +307,23 @@ async def test_doctor_runs_offline(capsys: pytest.CaptureFixture[str]) -> None:
     assert '"nat"' in capsys.readouterr().out
 
 
+async def test_chat_prints_the_same_top_5_and_pick_on_both_sides() -> None:
+    from punchy import cli
+
+    a, b = await pair(methods={"udp-host", "tcp-host", "tls"})
+    await asyncio.sleep(0.3)
+    la, lb = await asyncio.gather(cli.speed_report(a), cli.speed_report(b))
+    for lines in (la, lb):
+        assert any("top 5 methods" in x for x in lines)
+        assert lines[-1].strip().startswith("picked ")
+        rows = [x for x in lines if "Mbit/s" in x]
+        assert 1 <= len(rows) <= 5
+    assert [x for x in la if "Mbit/s" in x] == [x for x in lb if "Mbit/s" in x]
+    assert la[-1].split()[1] == lb[-1].split()[1] == (a.path.method if a.path else None)
+    # the table comes before the pick
+    assert la.index(next(x for x in la if "top 5" in x)) < len(la) - 1
+    await close(a, b)
+
+
 def test_unused_imports_kept() -> None:
     assert paths_mod.HEADER_LEN == 17
