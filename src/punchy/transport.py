@@ -1,4 +1,4 @@
-"""Plug-in byte-stream transports (BLE GATT, RFCOMM, L2CAP CoC, Wi-Fi Direct, your own).
+"""Plug-in byte-stream transports (any ordered, reliable byte pipe you can open to the peer).
 
 A transport only has to move bytes in order between the two peers. punchy runs its usual
 handshake and record encryption on top (the same as on TCP), so a transport needs no crypto

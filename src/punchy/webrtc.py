@@ -1,10 +1,14 @@
-"""WebRTC data channels as candidate paths (``pip install punchy[webrtc]``, uses aiortc).
+"""WebRTC data channels as candidate paths (uses aiortc).
 
-Enabled with ``Config(webrtc=True)`` on both sides. Each offer carries its own SDP offer
-(with ICE candidates; STUN only, never TURN). Offers are made at the same time, so roles are
-settled by the peer ids: the side with the lower id is the WebRTC offerer and the other side
-answers its SDP. The answer goes over the first punchy path that works (or the signaling
-channel), so WebRTC usually joins after the race and still takes part in the speed test.
+On by default; ``Config(webrtc=False)`` turns it off. Offers are made at the same time, so
+roles are settled by the peer ids: the side with the lower id is the WebRTC offerer and the
+other side answers its SDP (ICE candidates included; STUN only, never TURN).
+
+aiortc is imported and the SDP offer is built in the background, so neither holds up the
+punchy offer or the first path. If the SDP is ready when the punchy offer is built, it rides
+in it; otherwise it follows over the first path that works (or the signaling channel). The
+answer always goes that way, so WebRTC usually joins after the race and still takes part in
+the speed test.
 
 Two methods: ``webrtc`` (an ordered, reliable channel that carries punchy's reliable frames)
 and ``webrtcu`` (an unordered channel with no retransmissions, for datagrams). Each side
@@ -19,13 +23,12 @@ import hmac
 import struct
 from typing import TYPE_CHECKING, Any
 
-from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
-
-from ..paths import FrameReader, Path, clock
-from ..stun import parse_server
+from . import _preload
+from .paths import FrameReader, Path, clock
+from .stun import parse_server
 
 if TYPE_CHECKING:
-    from ..engine import Agent
+    from .engine import Agent
 
 CHUNK = 16 * 1024
 
@@ -139,27 +142,41 @@ class WebRtcPath(Path):
 
 
 class WebRtcManager:
-    """One RTCPeerConnection per connect, created while the offer is built."""
+    """One RTCPeerConnection per connect, prepared in the background while the offer is built."""
 
     method = "webrtc"
 
     def __init__(self, agent: Agent) -> None:
         self.agent = agent
+        self.rtc: Any = None
         self.pc: Any = None
         self.channels: dict[str, Any] = {}
         self.path: WebRtcPath | None = None
         self.sdp = ""
         self.offerer: bool | None = None
+        self.sdp_in_offer: bool | None = None
+        self.answering = False
+        self.prepared: asyncio.Task[None] | None = None
         agent.signal_handlers["rtc"] = self.on_signal
 
+    def start(self) -> None:
+        """Start importing aiortc and building the SDP offer; never waits."""
+        _preload.start("aiortc")
+        self.prepared = self.agent.spawn(self.prepare())
+
+    async def _load(self) -> Any:
+        if self.rtc is None:
+            self.rtc = await _preload.load("aiortc")
+        return self.rtc
+
     def _new_pc(self) -> Any:
+        rtc = self.rtc
         servers = []
         for s in self.agent.cfg.stun_list():
             host, port = parse_server(s)
-            servers.append(RTCIceServer(urls=f"stun:{host}:{port}"))
-        pc = RTCPeerConnection(RTCConfiguration(iceServers=servers))
+            servers.append(rtc.RTCIceServer(urls=f"stun:{host}:{port}"))
+        pc = rtc.RTCPeerConnection(rtc.RTCConfiguration(iceServers=servers))
 
-        @pc.on("datachannel")
         def _on_channel(ch: Any) -> None:
             self.channels[ch.label] = ch
             ch.on("open", self._maybe_ready)
@@ -168,20 +185,47 @@ class WebRtcManager:
                 ch.on("message", self.path._on_dgram)
             self._maybe_ready()
 
+        pc.on("datachannel", _on_channel)
         return pc
 
     async def prepare(self) -> None:
-        """Create the SDP offer (ICE gathering included) that goes into this side's offer."""
-        self.pc = self._new_pc()
-        rel = self.pc.createDataChannel("punchy", ordered=True)
-        dg = self.pc.createDataChannel("punchy-dg", ordered=False, maxRetransmits=0)
+        """Create the SDP offer (ICE gathering included). Sent to the peer once the roles are
+        known, unless it already rode in this side's offer."""
+        try:
+            await self._load()
+        except ImportError as e:
+            for m in ("webrtc", "webrtcu"):
+                self.agent.fail(m, f"aiortc failed to import: {e}")
+            return
+        if self.answering:
+            return
+        pc = self.pc = self._new_pc()
+        rel = pc.createDataChannel("punchy", ordered=True)
+        dg = pc.createDataChannel("punchy-dg", ordered=False, maxRetransmits=0)
         self.channels = {"punchy": rel, "punchy-dg": dg}
         rel.on("open", self._maybe_ready)
-        await asyncio.wait_for(self.pc.setLocalDescription(await self.pc.createOffer()), 10.0)
-        self.sdp = self.pc.localDescription.sdp
+        try:
+            await asyncio.wait_for(pc.setLocalDescription(await pc.createOffer()), 10.0)
+        except Exception as e:
+            if not self.answering:
+                for m in ("webrtc", "webrtcu"):
+                    self.agent.fail(m, f"could not build the SDP offer: {e}")
+            return
+        if pc is not self.pc:
+            return
+        self.sdp = pc.localDescription.sdp
+        self._send_offer()
 
     def offer_fields(self) -> dict[str, Any]:
-        return {"webrtc": self.sdp} if self.sdp else {}
+        # an empty string tells the peer that WebRTC is on and the SDP follows later
+        if self.sdp_in_offer is None:
+            self.sdp_in_offer = bool(self.sdp)
+        return {"webrtc": self.sdp}
+
+    def _send_offer(self) -> None:
+        if self.offerer and self.sdp and not self.sdp_in_offer:
+            self.sdp_in_offer = True
+            self.agent.spawn(self.agent.signal({"t": "rtc", "type": "offer", "sdp": self.sdp}))
 
     def on_hello(self, msg: dict[str, Any]) -> None:
         peer_sdp = msg.get("webrtc")
@@ -192,27 +236,41 @@ class WebRtcManager:
             return
         # the lower peer id makes the WebRTC offer; controlling is the higher id
         self.offerer = not keys.controlling
-        if not self.offerer:
-            self.agent.spawn(self._answer(peer_sdp))
+        if self.offerer:
+            self._send_offer()
+        elif peer_sdp:
+            self._start_answer(peer_sdp)
 
     def on_launch(self, methods: list[str]) -> None:
         if self.offerer is not None and ("webrtc" in methods or "webrtcu" in methods):
             self.agent.attempted("webrtc")
             self.agent.spawn(self._await())
 
+    def _start_answer(self, sdp: str) -> None:
+        if self.answering:
+            return
+        self.answering = True
+        self.agent.spawn(self._answer(sdp))
+
     async def _answer(self, sdp: str) -> None:
+        rtc = await self._load()
         old = self.pc
         self.pc = self._new_pc()
         self.channels = {}
         if old is not None:
             self.agent.spawn(old.close())
-        await self.pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="offer"))
+        await self.pc.setRemoteDescription(rtc.RTCSessionDescription(sdp=sdp, type="offer"))
         await self.pc.setLocalDescription(await self.pc.createAnswer())
         await self.agent.signal({"t": "rtc", "type": "answer", "sdp": self.pc.localDescription.sdp})
 
     def on_signal(self, msg: dict[str, Any]) -> None:
-        if msg.get("type") == "answer" and isinstance(msg.get("sdp"), str) and self.offerer:
-            self.agent.spawn(self.pc.setRemoteDescription(RTCSessionDescription(sdp=msg["sdp"], type="answer")))
+        sdp = msg.get("sdp")
+        if not isinstance(sdp, str) or not sdp:
+            return
+        if msg.get("type") == "offer" and self.offerer is False:
+            self._start_answer(sdp)
+        elif msg.get("type") == "answer" and self.offerer and self.rtc is not None:
+            self.agent.spawn(self.pc.setRemoteDescription(self.rtc.RTCSessionDescription(sdp=sdp, type="answer")))
 
     def _maybe_ready(self) -> None:
         rel = self.channels.get("punchy")

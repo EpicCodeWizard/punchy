@@ -4,8 +4,7 @@
   searches for its own session id with its TCP address; the other side searches.
 * LLMNR (224.0.0.252:5355) and NetBIOS name queries (UDP 137): the OS of the peer answers for
   its host name, which travels in the offer.
-* mDNS: ``<host>.local`` resolution through the OS, and DNS-SD (Bonjour) through the optional
-  ``zeroconf`` package.
+* mDNS: ``<host>.local`` resolution through the OS, and DNS-SD (Bonjour) through ``zeroconf``.
 * ICMP echo: reachability only (the peer's kernel answers; no data path).
 
 Every finder returns candidate addresses; the caller then opens an ordinary TCP path to them.
@@ -23,7 +22,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from . import netinfo
+from . import _preload, netinfo
 
 SSDP_GROUP = "239.255.255.250"
 SSDP_PORT = 1900
@@ -422,19 +421,19 @@ async def mdns_name_resolve(host: str, timeout: float = 4.0) -> list[str]:
     return out
 
 
-# Bonjour / DNS-SD (optional zeroconf) -----------------------------------------------------------
+# Bonjour / DNS-SD (zeroconf) --------------------------------------------------------------------
 
 
 class Bonjour:
     """Registers this peer as ``<sid>._punchy._tcp.local.`` and looks up the peer's instance."""
 
     def __init__(self) -> None:
-        from zeroconf.asyncio import AsyncZeroconf  # noqa: F401  (raises ImportError early)
-
         self.azc: Any = None
         self.info: Any = None
 
     async def register(self, sid: str, port: int, ips: list[str]) -> None:
+        # zeroconf is imported on punchy's import thread, so the event loop never waits for it
+        await _preload.load("zeroconf.asyncio")
         from zeroconf import ServiceInfo
         from zeroconf.asyncio import AsyncZeroconf
 

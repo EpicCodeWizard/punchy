@@ -12,10 +12,10 @@ from punchy import engine as connect_mod
 from punchy.candidates import Candidate
 from punchy.config import Config
 from punchy.link import Offer
-from punchy.methods import EXCLUDED, METHOD_NAMES, CATALOGUE, method_info
+from punchy.methods import CATALOGUE, EXCLUDED, METHOD_NAMES, method_info
 from punchy.session import SpeedResult, rank_paths
 
-# the source catalogue, entry for entry
+# the link-probe catalogue, probe for probe
 CATALOGUE_SAME = [
     "tcp",
     "tcp6ll",
@@ -80,11 +80,7 @@ def _resolve(dotted: str) -> object:
     if dotted.startswith("Agent."):
         return getattr(connect_mod.Agent, dotted.split(".", 1)[1])
     mod, cls, fn = dotted.rsplit(".", 2)
-    try:
-        m = importlib.import_module(mod)
-    except ImportError:
-        pytest.skip(f"{mod} needs an optional extra")
-    return getattr(getattr(m, cls), fn)
+    return getattr(getattr(importlib.import_module(mod), cls), fn)
 
 
 def test_every_catalogue_entry_is_implemented() -> None:
@@ -106,6 +102,20 @@ def test_implementation_functions_exist(name: str) -> None:
 
 def test_every_method_has_an_implementation() -> None:
     assert set(METHOD_NAMES) == set(connect_mod.IMPLEMENTATION)
+
+
+def test_method_count() -> None:
+    assert len(METHOD_NAMES) == 54
+
+
+def test_quic_webrtc_and_bonjour_are_on_by_default() -> None:
+    cfg = Config()
+    assert cfg.quic and cfg.webrtc and cfg.discovery
+    for m in ("quic", "quicdg", "quic-punch", "webrtc", "webrtcu", "bonjour"):
+        assert cfg.allows(m), m
+        assert method_info(m).extra == "", m
+    off = Config(quic=False, webrtc=False)
+    assert not off.quic and not off.webrtc
 
 
 def test_only_bluetooth_is_excluded() -> None:

@@ -20,11 +20,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import log
 from .config import Config
 from .engine import PROTOCOL_VERSION, Agent, make_config
 from .errors import ConnectError, LinkClosed, PunchyError
@@ -172,6 +174,8 @@ class Link:
     def __init__(self, config: Config | None = None, **options: Any) -> None:
         self.config = make_config(config, options)
         self.config.validate()
+        log.setup(self.config.debug)
+        self._log = log.get("link")
         self._agent: Agent | None = None
         self._offer: Offer | None = None
         self._session: Session | None = None
@@ -377,6 +381,8 @@ class Link:
         results = await agent.speed_test_all(paths)
         ranked = await agent.select_fastest(results)
         rows = [self._row(p, r) for p, r in ranked]
+        if self._log.isEnabledFor(logging.DEBUG):
+            self._log.debug("top 5: %s", "; ".join(str(r) for r in self.top(5)))
         self._emit(LinkEvent("retest", None, s.path, f"{len(rows)} methods measured"))
         return rows
 
@@ -491,11 +497,13 @@ class Link:
         self._call(self.on_path_change, old, new)
         if new is None and not self._down and self._session is not None and not self._session.closed:
             self._down = True
+            self._log.info("disconnected: re-racing every method for up to %g s", self.config.recover_time)
             self._emit(LinkEvent("disconnect", old, None, "every path is down; re-racing"))
             self._call(self.on_disconnect, "every path is down")
             self.agent.restart_attempts()
         elif new is not None and self._down:
             self._down = False
+            self._log.info("reconnected on %s", new.method)
             self._emit(LinkEvent("reconnect", old, new))
             self._call(self.on_reconnect, new)
 
@@ -523,6 +531,7 @@ class Link:
                     pass
                 if agent.keys is not None and agent.keys.controlling:
                     failed = [r.name for r in agent.report() if r.status == "failed"]
+                    self._log.debug("periodic re-test: retrying %d failed methods, then re-measuring", len(failed))
                     if failed:
                         agent.restart_attempts(failed)
                         await asyncio.sleep(min(3.0, cfg.timeout))

@@ -22,6 +22,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from . import log as _log
 from .errors import LinkClosed, StreamReset
 from .paths import LinkHooks, Path
 
@@ -292,6 +293,7 @@ class Session(LinkHooks):
         self._loop = asyncio.get_running_loop()
         self._keys = keys
         self._cfg = cfg
+        self.log = _log.get("session")
         self.peer_identity = peer_identity
         """The peer's identity public key (32 bytes), or None when it sent none."""
         self.sas = keys.sas
@@ -637,6 +639,7 @@ class Session(LinkHooks):
             self._paths.remove(path)
         if self.closed:
             return
+        self.log.debug("path down: %s %s", path.method, path.remote_text())
         if path is self._rpath or path is self._dpath:
             self._select(force=True)
         if not any(not p.dead for p in self._paths) and self._no_path_since is None:
@@ -675,6 +678,7 @@ class Session(LinkHooks):
         if not alive:
             self._rpath = self._dpath = None
             if old is not None:
+                self.log.info("every path is down (last was %s)", old.method)
                 self._notify(old, None)
             return
         ideal = self._ideal(alive)
@@ -688,6 +692,12 @@ class Session(LinkHooks):
             or (ideal is not cur and (ideal.kind != cur.kind or self._rtt(ideal) < 0.9 * self._rtt(cur)))
         )
         if switch and ideal is not cur:
+            self.log.info(
+                "reliable traffic: %s -> %s (%s)",
+                cur.method if cur is not None else "none",
+                ideal.method,
+                ideal.remote_text(),
+            )
             self._rpath = ideal
             self._switches += 1 if cur is not None else 0
             if cur is None or cur.dead or force:
@@ -946,6 +956,7 @@ class Session(LinkHooks):
                     if p.dead:
                         continue
                     if now - p.last_rx > cfg.idle_timeout:
+                        self.log.debug("path %s idle for %.1f s: closing it", p.method, now - p.last_rx)
                         p.close("idle")
                         continue
                     if now - p.last_ping >= cfg.keepalive:
@@ -959,6 +970,12 @@ class Session(LinkHooks):
                         others = [p for p in self._paths if not p.dead and p is not rp]
                         if others:
                             self._rpath = self._ideal(others)
+                            self.log.info(
+                                "%s stalled (no ack for %.2f s): failing over to %s",
+                                rp.method,
+                                now - self._last_ack_progress,
+                                self._rpath.method,
+                            )
                             self._switches += 1
                             self._replay(self._rpath)
                             self._last_ack_progress = now
@@ -968,6 +985,7 @@ class Session(LinkHooks):
                     self._last_ack_progress = now
                 self._select()
                 if self._no_path_since is not None and now - self._no_path_since > cfg.recover_time:
+                    self.log.info("no path came back within %g s: closing", cfg.recover_time)
                     self._shutdown("every path to the peer died")
                     await self._run_cleanups()
                     return

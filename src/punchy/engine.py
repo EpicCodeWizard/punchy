@@ -21,13 +21,14 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import logging
 import random
 import socket
 import time
 from collections.abc import Callable, Coroutine, Iterable
 from typing import Any
 
-from . import crypto, discovery, netinfo, stun, wrappers
+from . import _preload, crypto, discovery, log, netinfo, stun, wrappers
 from .candidates import Candidate
 from .config import EXTERNAL_DISABLED, Config
 from .errors import AuthError, ConnectError, SignalingError
@@ -44,6 +45,8 @@ PROTOCOL_VERSION = 1
 _SCHEDULE = (0.0, 0.05, 0.1, 0.2, 0.3, 0.5, 0.8)
 _PUBLIC_TCP = ("pp", "upnp", "natpmp", "pcp", "public", "srflx")
 _HOSTISH = ("host", "public", "overlay")
+QUIC_METHODS = ("quic", "quicdg", "quic-punch")
+WEBRTC_METHODS = ("webrtc", "webrtcu")
 # start offsets (seconds) of the heavier methods, so the cheap direct checks get the first
 # milliseconds of the event loop; candidate checks, broadcast and multicast start at once
 _TIER_DELAY = {
@@ -63,6 +66,10 @@ _TIER_DELAY = {
     "tunnel": 0.05,
     "relay": 0.0,
 }
+
+
+def _cand_text(c: Candidate) -> str:
+    return f"{c.proto}/{c.type} {fmt_addr((c.ip, c.port))}"
 
 
 def _b64(b: bytes) -> str:
@@ -200,6 +207,7 @@ class Agent:
 
     def __init__(self, cfg: Config, sig: Signaling | None = None) -> None:
         cfg.validate()
+        log.setup(cfg.debug)
         self.cfg = cfg
         self.sig = sig
         self.loop = asyncio.get_running_loop()
@@ -208,6 +216,7 @@ class Agent:
         self.eph = crypto.Ephemeral()
         self.peer_id = _b64(self.eph.public)
         self.sid = hashlib.sha256(self.eph.public).hexdigest()[:16]
+        self.log = log.get("engine", self.sid[:6])
         self.keys: crypto.KeySchedule | None = None
         self.link: Session | None = None
         self.mux: UdpMux | None = None
@@ -269,6 +278,8 @@ class Agent:
         return (time.perf_counter() - self._t0p) * 1000
 
     def attempted(self, method: str) -> None:
+        if method not in self.tried:
+            self.log.debug("start %s", method)
         self.tried.add(method)
 
     def ok(self, method: str, rtt: float | None = None, detail: str = "") -> None:
@@ -280,6 +291,14 @@ class Agent:
             r.status = "ok"
             r.ms = self._ms()
             r.detail = detail
+            if self.log.isEnabledFor(logging.DEBUG):
+                self.log.debug(
+                    "%s ok after %.1f ms%s%s",
+                    method,
+                    r.ms,
+                    f", rtt {rtt * 1000:.2f} ms" if rtt is not None else "",
+                    f" ({detail})" if detail else "",
+                )
         if rtt is not None:
             r.rtt_ms = rtt * 1000 if r.rtt_ms is None else min(r.rtt_ms, rtt * 1000)
         self._changed.set()
@@ -291,6 +310,8 @@ class Agent:
         self.tried.add(method)
         if r.status == "ok" or (r.status == "skipped" and r.detail.startswith("disabled")):
             return
+        if r.status != "failed":
+            self.log.debug("%s failed: %s", method, detail)
         r.status = "failed"
         r.detail = detail
         self._changed.set()
@@ -298,6 +319,7 @@ class Agent:
     def skip(self, method: str, detail: str) -> None:
         r = self.results.get(method)
         if r is not None and r.status == "pending":
+            self.log.debug("%s skipped: %s", method, detail)
             r.status, r.detail = "skipped", detail
             self._changed.set()
 
@@ -340,6 +362,7 @@ class Agent:
         if self._bound:
             return
         self._bound = True
+        self._preload()
         cfg = self.cfg
         if cfg.ipv4:
             self.ep4 = await UdpEndpoint.bind(socket.AF_INET, cfg.udp_port, broadcast=True)
@@ -406,9 +429,9 @@ class Agent:
                     self.bonjour = discovery.Bonjour()
                     # registration probes the network for about a second: never hold the offer for it
                     self._bonjour_task = self.spawn(self._register_bonjour())
-                except ImportError:
+                except Exception as e:
                     self.bonjour = None
-                    self.fail("bonjour", "zeroconf is not installed (pip install punchy[mdns])")
+                    self.fail("bonjour", f"mDNS service registration did not start: {e}")
 
     async def _register_bonjour(self) -> None:
         ips = [a.ip for a in netinfo.local_addresses(self.cfg.loopback) if a.family == socket.AF_INET]
@@ -464,6 +487,8 @@ class Agent:
         for c in out:
             if c not in self.local_cands:
                 self.local_cands.append(c)
+        if self.log.isEnabledFor(logging.DEBUG):
+            self.log.debug("%d host candidates: %s", len(out), ", ".join(_cand_text(c) for c in out))
         return out
 
     # step 2: reflexive addresses, router mappings, relay allocations ---------------------------
@@ -498,6 +523,15 @@ class Agent:
                     await self._add_local(new)
         local_ips = {a.ip for a in netinfo.local_addresses()}
         self.my_nat = stun.classify(ep.local_port, local_ips, results)
+        nat = self.my_nat
+        self.log.debug(
+            "NAT %s, public %s from %d of %d STUN servers (%s)",
+            nat.type,
+            fmt_addr(nat.mapped) if nat.mapped else "?",
+            len(results),
+            len(servers),
+            nat.detail,
+        )
         return self.my_nat
 
     async def map_router_ports(self) -> list[Mapping]:
@@ -524,6 +558,14 @@ class Agent:
         got: list[Mapping] = []
 
         def on_mapping(m: Mapping) -> None:
+            self.log.debug(
+                "router mapping %s %s port %d -> %s:%d",
+                m.method,
+                m.protocol,
+                m.internal_port,
+                m.external_ip,
+                m.external_port,
+            )
             self.mappings.append(m)
             got.append(m)
             self.spawn(self._add_local([Candidate(m.protocol, m.external_ip, m.external_port, m.method)]))
@@ -538,6 +580,7 @@ class Agent:
             gateway6=gw6,
             on_mapping=on_mapping,
         )
+        self.log.debug("router port mapping done: %d mappings (gateways %s)", len(got), gateways or "none found")
         return got
 
     async def allocate_relays(self) -> list[Candidate]:
@@ -592,6 +635,8 @@ class Agent:
         if not new:
             return
         self.local_cands.extend(new)
+        if self.log.isEnabledFor(logging.DEBUG):
+            self.log.debug("new local candidates: %s", ", ".join(_cand_text(c) for c in new))
         if self.keys is not None or self.sig is not None:
             await self.signal({"t": "cands", "cands": [c.to_wire() for c in new]})
 
@@ -620,7 +665,15 @@ class Agent:
                 await asyncio.wait_for(asyncio.shield(self._gather_task), w)
             except asyncio.TimeoutError:
                 pass
-        return self.offer()
+        o = self.offer()
+        self.log.debug(
+            "offer ready after %.0f ms: %d candidates, NAT %s, fields %s",
+            self._ms(),
+            len(o["cands"]),
+            self.my_nat.type if self.my_nat else "not known yet",
+            ", ".join(sorted(k for k in o if k not in ("t", "v", "pub", "sid", "cands", "sig", "id"))),
+        )
+        return o
 
     def offer(self) -> Message:
         """This side's offer as it stands now (JSON-serializable)."""
@@ -765,6 +818,14 @@ class Agent:
         except (TypeError, ValueError):
             win = cfg.stream_window
         link = Session(keys, cfg, peer_identity=peer_ident, peer_window=win)
+        link.log = log.get("session", self.sid[:6])
+        self.log.info(
+            "accepted the offer of peer %s: %d candidates, NAT %s, this side %s",
+            str(remote.get("sid") or "?")[:6],
+            len(remote.get("cands") or []),
+            (remote.get("nat") or {}).get("type", "?") if isinstance(remote.get("nat"), dict) else "?",
+            "controlling" if keys.controlling else "controlled",
+        )
         link._report = self.report
         link._cleanups.append(self._cleanup)
         link.on_control = self._dispatch_message
@@ -839,6 +900,8 @@ class Agent:
             raise ConnectError("accept the peer's offer first")
         names = [m for m in (methods if methods is not None else METHOD_NAMES) if self.cfg.allows(m)]
         new = [m for m in names if m not in self.active]
+        if new:
+            self.log.debug("racing %d methods: %s", len(new), ", ".join(new))
         if not self.active:
             # connect times count from the start of the race, not from building the offer
             self._t0p = time.perf_counter()
@@ -965,11 +1028,25 @@ class Agent:
         try:
             link = await asyncio.wait_for(self.wait_link(), self.cfg.timeout)
         except asyncio.TimeoutError:
+            self.log.info("race failed: %s", self._why())
             await self.abort()
             raise ConnectError(self._why(), self.report()) from None
         except BaseException:
             await self.abort()
             raise
+        p = link._rpath
+        if p is not None and self.log.isEnabledFor(logging.INFO):
+            first = min(
+                (r for r in self.results.values() if r.ok and r.ms is not None), key=lambda r: r.ms or 0.0, default=None
+            )
+            self.log.info(
+                "first path: %s after %.1f ms; now on %s (%s); connect returns after %.1f ms",
+                first.name if first else p.method,
+                (first.ms or 0.0) if first else self._ms(),
+                p.method,
+                p.remote_text(),
+                self._ms(),
+            )
         return link
 
     def _why(self) -> str:
@@ -1007,6 +1084,14 @@ class Agent:
             async with sem:
                 r = await link.speed_test(p, self.cfg.speed_bytes)
             self.speed[p.method] = r
+            if self.log.isEnabledFor(logging.DEBUG):
+                self.log.debug(
+                    "speed %s: %s Mbit/s, latency %s ms%s",
+                    p.method,
+                    f"{r.throughput_mbps:.1f}" if r.throughput_mbps is not None else "?",
+                    f"{r.latency_ms:.2f}" if r.latency_ms is not None else "?",
+                    f" ({r.error})" if r.error else "",
+                )
             mr = self.results.get(p.method)
             if mr is not None:
                 mr.latency_ms = r.latency_ms
@@ -1032,6 +1117,14 @@ class Agent:
         cur_r = next((r for p, r in ranked if p is cur), None)
         best_r = ranked[0][1]
         margin = 1 + self.cfg.switch_margin
+        if self.log.isEnabledFor(logging.DEBUG):
+            self.log.debug(
+                "ranking: %s",
+                "; ".join(
+                    f"{i}. {p.method} {r.throughput_mbps or 0:.1f} Mbit/s {r.latency_ms or 0:.2f} ms"
+                    for i, (p, r) in enumerate(ranked[:5], 1)
+                ),
+            )
         if (
             cur is None
             or cur_r is None
@@ -1039,8 +1132,25 @@ class Agent:
             or cur is good[0]
             or (best_r.throughput_mbps or 0) > (cur_r.throughput_mbps or 0) * margin
         ):
+            if cur is not good[0] and self.log.isEnabledFor(logging.INFO):
+                self.log.info(
+                    "moving to %s (%.1f Mbit/s; current %s %s Mbit/s, margin %.0f%%)",
+                    good[0].method,
+                    best_r.throughput_mbps or 0,
+                    cur.method if cur else "none",
+                    f"{cur_r.throughput_mbps:.1f}" if cur_r and cur_r.throughput_mbps is not None else "?",
+                    self.cfg.switch_margin * 100,
+                )
             link.set_ranking(good)
         else:
+            self.log.info(
+                "keeping %s: %s is not %.0f%% faster (%.1f vs %.1f Mbit/s)",
+                cur.method,
+                good[0].method,
+                self.cfg.switch_margin * 100,
+                best_r.throughput_mbps or 0,
+                cur_r.throughput_mbps or 0,
+            )
             link.set_ranking([cur, *[p for p in good if p is not cur]])
         speeds = {p.method: [r.latency_ms, r.throughput_mbps] for p, r in ranked}
         await self.signal({"t": "rank", "order": [p.method for p in link._ranked], "speed": speeds})
@@ -1133,6 +1243,7 @@ class Agent:
         their addresses can be verified afresh; live paths stay."""
         if self._cleaned or self.keys is None:
             return
+        self.log.debug("re-racing %s", ", ".join(methods) if methods is not None else "every method")
         if self.mux is not None:
             for k, p in list(self.mux.by_addr.items()):
                 if p.dead or not p.validated:
@@ -1363,6 +1474,7 @@ class Agent:
         if self.link is None:
             return
         path.link = self.link
+        self.log.debug("path up: %s %s -> %s", path.method, path.local_text(), path.remote_text())
         self.link.add_path(path)
         self._changed.set()
 
@@ -1808,39 +1920,49 @@ class Agent:
         self.ok(t.method, None, "")
         self._add_path(path)
 
-    # optional extras --------------------------------------------------------------------------------
+    # QUIC, WebRTC, relays and the tunnel --------------------------------------------------------
+
+    def _want_quic(self) -> bool:
+        return self.cfg.quic and any(self.cfg.allows(m) for m in QUIC_METHODS)
+
+    def _want_webrtc(self) -> bool:
+        return self.cfg.webrtc and any(self.cfg.allows(m) for m in WEBRTC_METHODS)
+
+    def _preload(self) -> None:
+        """Start the heavy imports on a worker thread, in the order they are needed."""
+        names = []
+        if self._want_quic():
+            names.append("punchy.quic")
+        if self.cfg.discovery and self.cfg.allows("bonjour"):
+            names.append("zeroconf.asyncio")
+        if self._want_webrtc():
+            names.append("aiortc")
+        _preload.start(*names)
 
     async def _extras_prepare(self) -> None:
         if self._extras_ready:
             return
         self._extras_ready = True
         cfg = self.cfg
-        if cfg.quic and any(cfg.allows(m) for m in ("quic", "quicdg", "quic-punch")):
+        if self._want_quic():
             try:
-                from .extras.quic import QuicManager
-
-                self.extras.append(QuicManager(self))
+                quic = await _preload.load("punchy.quic")
+                self.extras.append(quic.QuicManager(self))
             except ImportError as e:
-                for m in ("quic", "quicdg", "quic-punch"):
-                    self.fail(m, f"aioquic is not installed ({e}); pip install punchy[quic]")
+                for m in QUIC_METHODS:
+                    self.fail(m, f"aioquic failed to import: {e}")
         elif not cfg.quic:
-            for m in ("quic", "quicdg", "quic-punch"):
+            for m in QUIC_METHODS:
                 self.skip(m, "off (Config.quic=False)")
-        if cfg.webrtc and any(cfg.allows(m) for m in ("webrtc", "webrtcu")):
-            try:
-                from .extras.webrtc import WebRtcManager
+        if self._want_webrtc():
+            from .webrtc import WebRtcManager
 
-                wm = WebRtcManager(self)
-                await wm.prepare()
-                self.extras.append(wm)
-            except ImportError as e:
-                for m in ("webrtc", "webrtcu"):
-                    self.fail(m, f"aiortc is not installed ({e}); pip install punchy[webrtc]")
+            wm = WebRtcManager(self)
+            wm.start()
+            self.extras.append(wm)
         elif not cfg.webrtc:
-            for m in ("webrtc", "webrtcu"):
+            for m in WEBRTC_METHODS:
                 self.skip(m, "off (Config.webrtc=False)")
-        if not any(isinstance(t, ByteTransport) and t.method == "wifi-direct" for t in cfg.transports):
-            self.skip("wifi-direct", "no WifiDirectTransport in Config.transports")
         if not cfg.relay_list():
             for m in ("relay", "turn-udp", "turn-tcp"):
                 self.skip(m, "no relays configured (opt-in: Config.relays)")
@@ -1946,13 +2068,12 @@ IMPLEMENTATION: dict[str, str] = {
     "https": "Agent._wrapped",
     "ws": "Agent._wrapped",
     "wss": "Agent._wrapped",
-    "quic": "punchy.extras.quic.QuicManager.on_udp_path",
-    "quicdg": "punchy.extras.quic.QuicManager._probe_datagram",
-    "quic-punch": "punchy.extras.quic.QuicManager.on_udp_path",
-    "webrtc": "punchy.extras.webrtc.WebRtcManager._await",
-    "webrtcu": "punchy.extras.webrtc.WebRtcManager._await",
+    "quic": "punchy.quic.QuicManager.on_udp_path",
+    "quicdg": "punchy.quic.QuicManager._probe_datagram",
+    "quic-punch": "punchy.quic.QuicManager.on_udp_path",
+    "webrtc": "punchy.webrtc.WebRtcManager._await",
+    "webrtcu": "punchy.webrtc.WebRtcManager._await",
     "icmp": "Agent._icmp",
-    "wifi-direct": "punchy.extras.wifidirect.WifiDirectTransport.open",
     "relay": "Agent._relays",
     "turn-udp": "Agent.allocate_relays",
     "turn-tcp": "Agent.allocate_relays",

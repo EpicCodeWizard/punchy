@@ -28,7 +28,7 @@ from .crypto import Identity
 from .engine import Agent, connect, predict_ports
 from .errors import AuthError, ConnectError, LinkClosed, PunchyError, SignalingError, StreamReset
 from .link import Link, LinkEvent, MethodSpeed, Offer, parse_offer
-from .methods import EXCLUDED, METHOD_NAMES, METHODS, CATALOGUE, THIRD_PARTY, MethodInfo, MethodResult
+from .methods import CATALOGUE, EXCLUDED, METHOD_NAMES, METHODS, THIRD_PARTY, MethodInfo, MethodResult
 from .server import RelayServer, RendezvousServer
 from .session import LinkStats, PathInfo, Session, SpeedResult, Stream, rank_paths
 from .signaling import (
@@ -46,6 +46,7 @@ from .stun import NatInfo
 from .transport import ByteTransport, Pipe, QueuePipe
 
 __all__ = [
+    "CATALOGUE",
     "DEFAULT_STUN",
     "EXCLUDED",
     "EXTERNAL_DATA_METHODS",
@@ -53,7 +54,6 @@ __all__ = [
     "METHOD_NAMES",
     "PUBLIC_RELAYS",
     "SETUP_SERVERS",
-    "CATALOGUE",
     "THIRD_PARTY",
     "Agent",
     "AuthError",

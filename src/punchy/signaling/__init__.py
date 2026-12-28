@@ -3,7 +3,7 @@
 Built in: :class:`MemorySignaling` (tests), :class:`RendezvousSignaling` (a ``punchy server``),
 :class:`ManualSignaling` (copy-paste tokens), :class:`LanSignaling` (multicast/broadcast),
 :class:`SweepSignaling` (/24 TCP sweep) and :class:`CallbackSignaling` (wrap any text channel).
-More in :mod:`punchy.extras` (mDNS, BLE, QR, acoustic).
+For bootstrap, :mod:`punchy.extras` adds QR codes and sound.
 """
 
 from .base import Message, Signaling

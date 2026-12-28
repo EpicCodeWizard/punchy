@@ -32,7 +32,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install -e ".[dev,quic,mdns,qr]"
+      - run: pip install -e ".[dev,qr]"
       - run: pytest -q -rs -p no:cacheprovider
         env:
           PYTHONUNBUFFERED: "1"

@@ -117,7 +117,7 @@ def methods(args: argparse.Namespace) -> int:
     for m in METHODS:
         _p(f"{m.name:<14} {m.transport:<9} {m.description}{'  [extra: ' + m.extra + ']' if m.extra else ''}")
     if args.catalogue:
-        _p("\nsource catalogue -> punchy method:")
+        _p("\nlink-probe catalogue -> punchy method:")
         for k, v in CATALOGUE.items():
             _p(f"  {k:<18} {v}")
     return 0
@@ -203,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--json", action="store_true")
 
     m = sub.add_parser("methods", help="list every connection method")
-    m.add_argument("--catalogue", action="store_true", help="also print the source catalogue mapping")
+    m.add_argument("--catalogue", action="store_true", help="also print the link-probe catalogue")
 
     c = sub.add_parser("chat", help="swap offers by copy-paste and chat (type /top for the fastest methods)")
     c.add_argument("--psk", help="pre-shared key both sides type")

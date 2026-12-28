@@ -97,8 +97,8 @@ class FrameReader:
 
 
 class Path:
-    """A verified way to the peer. Subclasses: :class:`UdpPath`, :class:`TcpPath` and the
-    optional transports in :mod:`punchy.extras`."""
+    """A verified way to the peer. Subclasses: :class:`UdpPath`, :class:`TcpPath`, and the QUIC
+    and WebRTC paths in :mod:`punchy.quic` and :mod:`punchy.webrtc`."""
 
     kind = "?"
 
@@ -441,11 +441,11 @@ class UdpMux:
                 # one local path per peer path id: each peer path runs its own ARQ sequence
                 # numbers, so two of them must never share one receiver
                 hint = self.agent.method_for_addr(k) if self.agent is not None else None
-                fresh = UdpPath(self, ep, addr, SendState(self.keys), hint or "udp-prflx")
-                fresh.method_hint = hint
+                new_path = UdpPath(self, ep, addr, SendState(self.keys), hint or "udp-prflx")
+                new_path.method_hint = hint
                 if path is None or path.dead:
-                    self.by_addr[(id(ep), k)] = fresh
-                path = fresh
+                    self.by_addr[(id(ep), k)] = new_path
+                path = new_path
             if path.peer_cid is None:
                 path.peer_cid = cid
             rs = RecvState(aead, path)

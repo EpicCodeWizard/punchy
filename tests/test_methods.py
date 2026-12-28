@@ -2,14 +2,14 @@
 
 Methods that need the network to cooperate (multicast, name services, link-local IPv6, ICMP)
 skip with the reason when this machine or CI runner does not allow them. Methods that need two
-different public addresses (a real NAT), a router, or radio hardware are skip-marked.
+different public addresses (a real NAT) are skip-marked.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import socket
-import sys
 
 import pytest
 
@@ -26,6 +26,17 @@ async def roundtrip(a: punchy.Link, b: punchy.Link) -> None:
     assert await asyncio.wait_for(b.recv(), 5) == b"ping"
     await b.send(b"pong")
     assert await asyncio.wait_for(a.recv(), 5) == b"pong"
+
+
+async def wait_path(link: punchy.Link, method: str, timeout: float = 8.0) -> bool:
+    """True once ``link`` has a live path of ``method`` (each side adds its own)."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    while loop.time() < end:
+        if any(p.method == method and not p.dead for p in link.session.path_objects()):
+            return True
+        await asyncio.sleep(0.02)
+    return False
 
 
 async def only(method: str, **over: object) -> tuple[punchy.Link, punchy.Link]:
@@ -101,8 +112,6 @@ ENV = {
 @pytest.mark.parametrize("method", sorted(ENV))
 async def test_lan_discovery(method: str) -> None:
     """Needs the network and OS to pass multicast/broadcast or answer name queries."""
-    if method == "bonjour":
-        pytest.importorskip("zeroconf")
     ips = None
     if method == "mcast6":
         ips = _link_local()[:1] or ["::1"]
@@ -309,10 +318,10 @@ async def test_tunnel() -> None:
 
 
 async def test_quic_and_datagrams() -> None:
-    pytest.importorskip("aioquic")
-    a, b = await pair(methods={"udp-host", "quic", "quicdg"}, quic=True)
+    a, b = await pair(methods={"udp-host", "quic", "quicdg"})
     r = await wait_ok(a, "quic", 8)
     assert r.status == "ok", r.detail
+    assert await wait_path(a, "quic") and await wait_path(b, "quic")
     a.use_method("quic")
     b.use_method("quic")
     await roundtrip(a, b)
@@ -321,15 +330,22 @@ async def test_quic_and_datagrams() -> None:
     await close(a, b)
 
 
+async def test_quic_and_webrtc_can_be_turned_off() -> None:
+    a, b = await pair(methods={"udp-host", "quic", "quicdg", "webrtc", "webrtcu"}, quic=False, webrtc=False)
+    for m in ("quic", "quicdg", "webrtc", "webrtcu"):
+        r = a.agent.results[m]
+        assert r.status == "skipped" and "off" in r.detail, (m, r)
+    await roundtrip(a, b)
+    await close(a, b)
+
+
 @pytest.mark.skipif(not _has_v6_loopback(), reason="needs ::1 for the host candidates")
 async def test_quic_punch() -> None:
     """QUIC on a path that is not a LAN host path (the hairpinned STUN mapping)."""
-    pytest.importorskip("aioquic")
     srv = await _stun_server()
     try:
         a, b = await pair(
             methods={"udp-hairpin", "quic-punch"},
-            quic=True,
             local_ips=["::1"],
             stun_servers=[f"127.0.0.1:{srv.port}"],
             gather_time=1.0,
@@ -343,10 +359,8 @@ async def test_quic_punch() -> None:
 
 @pytest.mark.parametrize("order", ["a-first", "b-first"])
 async def test_webrtc(order: str) -> None:
-    pytest.importorskip("aiortc")
     a, b = await pair(
         methods={"udp-host", "webrtc", "webrtcu"},
-        webrtc=True,
         timeout=10.0,
         upgrade_time=15.0,
         local_ips=None,
@@ -357,6 +371,7 @@ async def test_webrtc(order: str) -> None:
     if r.status != "ok":
         await close(a, b)
         pytest.skip(f"aiortc ICE did not complete here: {r.detail}")
+    assert await wait_path(first, "webrtc") and await wait_path(second, "webrtc")
     first.use_method("webrtc")
     second.use_method("webrtc")
     await roundtrip(first, second)
@@ -365,8 +380,58 @@ async def test_webrtc(order: str) -> None:
     await close(a, b)
 
 
-@pytest.mark.hardware
-@pytest.mark.skipif(sys.platform != "win32", reason="Wi-Fi Direct needs Windows")
-@pytest.mark.skip(reason="needs a second Wi-Fi Direct capable device in range")
-async def test_wifi_direct() -> None:
-    raise AssertionError
+def _reset_punchy_logger() -> None:
+    lg = logging.getLogger("punchy")
+    lg.setLevel(logging.NOTSET)
+    lg.propagate = True
+    for h in list(lg.handlers):
+        if not isinstance(h, logging.NullHandler):
+            lg.removeHandler(h)
+
+
+async def test_debug_logs_the_connect(caplog: pytest.LogCaptureFixture) -> None:
+    try:
+        with caplog.at_level(logging.DEBUG, logger="punchy"):
+            a, b = await pair(methods={"udp-host", "tcp-host"}, debug=True, psk="s3cret-psk", speed_test=True)
+            await a.test_methods()
+            await close(a, b)
+        msgs = [r.getMessage() for r in caplog.records if r.name.startswith("punchy.")]
+        for want in ("host candidates", "offer ready", "racing", "start udp-host", "ok after", "first path:"):
+            assert any(want in m for m in msgs), want
+        assert any(m.split("] ", 1)[-1].startswith("speed ") for m in msgs)
+        assert any("ranking:" in m for m in msgs)
+        assert not any("s3cret-psk" in m for m in msgs)
+    finally:
+        _reset_punchy_logger()
+
+
+async def test_debug_off_prints_nothing(capfd: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture) -> None:
+    _reset_punchy_logger()
+    a, b = await pair(methods={"udp-host"})
+    await roundtrip(a, b)
+    await close(a, b)
+    assert "punchy" not in capfd.readouterr().err
+    assert not [r for r in caplog.records if r.name.startswith("punchy.")]
+    assert all(isinstance(h, logging.NullHandler) for h in logging.getLogger("punchy").handlers)
+
+
+def test_debug_true_adds_a_stderr_handler_only_when_nothing_is_configured() -> None:
+    from punchy import log
+
+    root = logging.getLogger()
+    saved = root.handlers[:]
+    try:
+        root.handlers = []
+        log.setup(True)
+        lg = logging.getLogger("punchy")
+        assert lg.level == logging.DEBUG
+        assert sum(isinstance(h, logging.StreamHandler) for h in lg.handlers) == 1
+        log.setup(True)
+        assert sum(isinstance(h, logging.StreamHandler) for h in lg.handlers) == 1
+        _reset_punchy_logger()
+        target = logging.getLogger("myapp.p2p")
+        log.setup(target)
+        assert lg.level == logging.DEBUG and not lg.propagate
+    finally:
+        root.handlers = saved
+        _reset_punchy_logger()

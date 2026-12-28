@@ -77,12 +77,8 @@ async def connect_times(methods: list[str]) -> list[dict[str, Any]]:
             relay = RelayServer("127.0.0.1", 0)
             await relay.start()
             extra["relays"] = [f"punchy://127.0.0.1:{relay.port}"]
-        if m == "quic":
-            extra["quic"] = True
-            extra["methods"] = {"udp-host", "quic"}
-        elif m == "webrtc":
-            extra["webrtc"] = True
-            extra["methods"] = {"udp-host", "webrtc"}
+        if m in ("quic", "webrtc"):
+            extra["methods"] = {"udp-host", m}
         else:
             extra["methods"] = {m}
         try:
@@ -148,7 +144,7 @@ async def latency(method: str, n: int = 1000, **over: Any) -> dict[str, Any]:
 
 async def throughput(method: str, nbytes: int, **over: Any) -> dict[str, Any]:
     if method in ("quic",):
-        a, b, _ = await pair(methods={"udp-host", "quic"}, quic=True, **over)
+        a, b, _ = await pair(methods={"udp-host", "quic"}, **over)
         t = time.perf_counter()
         while time.perf_counter() - t < 10 and not all(
             any(p.method == "quic" for p in x.session.path_objects()) for x in (a, b)

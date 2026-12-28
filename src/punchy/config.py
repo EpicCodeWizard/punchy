@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -106,8 +107,8 @@ class Config:
     """Start heavier methods (TLS/HTTP/WebSocket wrappers, name discovery) tens of milliseconds
     after the direct checks, so the first path is found sooner. Every method still runs."""
     discovery: bool = True
-    """Answer LAN discovery (SSDP, WS-Discovery, multicast checks, Bonjour when zeroconf is
-    installed) so the peer can find this side by name or by search."""
+    """Answer LAN discovery (SSDP, WS-Discovery, multicast checks, Bonjour) so the peer can
+    find this side by name or by search."""
     gather_time: float = 1.5
     """How long building an offer waits for STUN and router answers. Later answers reach the
     peer over the first path that works."""
@@ -164,16 +165,24 @@ class Config:
     """NAT-PMP/PCP server port (tests point it at a fake gateway)."""
     upnp: bool = True
     """Try UPnP-IGD (SSDP discovery plus SOAP)."""
-    quic: bool = False
-    """Carry reliable data over QUIC (aioquic, ``pip install punchy[quic]``) on the punched UDP
-    path instead of punchy's own ARQ."""
-    webrtc: bool = False
-    """Also race a WebRTC data channel (aiortc, ``pip install punchy[webrtc]``)."""
+    quic: bool = True
+    """Race QUIC (aioquic) on every verified UDP path, on the same socket: the ``quic``,
+    ``quicdg`` and ``quic-punch`` methods. False turns them off."""
+    webrtc: bool = True
+    """Race a WebRTC data channel (aiortc): the ``webrtc`` and ``webrtcu`` methods. It is
+    prepared in the background and joins after the first path. False turns it off."""
     transports: Sequence[object] = ()
-    """Extra byte-stream transports (such as Wi-Fi Direct from :mod:`punchy.extras`, or your
-    own :class:`punchy.ByteTransport`). Each is raced like any other method."""
+    """Extra byte-stream transports (your own :class:`punchy.ByteTransport` subclasses). Each
+    is raced like any other method."""
     gateway6: str | None = None
     """The IPv6 router for PCP pinholes. None: detected."""
+    debug: bool | int | logging.Logger | None = False
+    """Log what the connect does through the standard :mod:`logging` module, under the
+    ``"punchy"`` logger: candidates, NAT and router results, every method's start, result and
+    connect time, the race winner, speed tests and ranking, path switches, failover, recovery and
+    re-tests. True: DEBUG level, printed to stderr when no logging handler is configured. An int:
+    that level. A :class:`logging.Logger`: punchy's records go to it. False: nothing (the
+    library only adds a NullHandler). Keys, secrets and full offers are never logged."""
     extra: dict[str, object] = field(default_factory=dict)
     """Free-form settings for experiments; ignored by punchy itself."""
 

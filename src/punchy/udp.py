@@ -2,7 +2,7 @@
 
 One endpoint multiplexes traffic on one port, told apart by the first byte as RFC 7983 and
 RFC 9443 do: STUN (0x00-0x03), punchy packets (0x9D, inside the range RFC 9443 leaves to RTP,
-which punchy never uses) and QUIC (0x40-0x7F, 0xC0-0xFF) for the optional QUIC backend.
+which punchy never uses) and QUIC (0x40-0x7F, 0xC0-0xFF) for the QUIC methods.
 """
 
 from __future__ import annotations

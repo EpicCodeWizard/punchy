@@ -1,5 +1,5 @@
-"""The method registry: every way punchy tries to reach a peer, and how each maps to the
-link-probe catalogue it was ported from."""
+"""The method registry: every way punchy tries to reach a peer, and the link-probe catalogue
+(same-network and cross-network probes) that the methods cover."""
 
 from __future__ import annotations
 
@@ -99,7 +99,7 @@ METHODS: tuple[MethodInfo, ...] = (
     _m("tcp-inbound", "tcp", "TCP connection the peer opened to this side's listener"),
     _m("tfo", "tcp", "TCP with TCP Fast Open switched on (data in the SYN where the OS supports it)"),
     # name and service discovery, then TCP
-    _m("bonjour", "tcp", "mDNS/DNS-SD service discovery (zeroconf), then TCP", extra="mdns"),
+    _m("bonjour", "tcp", "mDNS/DNS-SD service discovery (zeroconf), then TCP"),
     _m("mdnsname", "tcp", "mDNS <host>.local resolution by the OS, then TCP"),
     _m("llmnr", "tcp", "LLMNR name query (224.0.0.252:5355), then TCP"),
     _m("netbios", "tcp", "NetBIOS name query (UDP 137 broadcast), then TCP"),
@@ -112,19 +112,13 @@ METHODS: tuple[MethodInfo, ...] = (
     _m("ws", "tcp", "WebSocket (binary messages)"),
     _m("wss", "tcp", "WebSocket over TLS, pinned certificate"),
     # QUIC and WebRTC
-    _m("quic", "quic", "QUIC stream on a verified LAN UDP path, reusing its socket", extra="quic"),
-    _m("quicdg", "quic", "QUIC DATAGRAM frames (RFC 9221) on the QUIC path", extra="quic"),
-    _m("quic-punch", "quic", "QUIC stream on a hole-punched UDP path, reusing its socket", extra="quic"),
-    _m(
-        "webrtc",
-        "webrtc",
-        "WebRTC data channel, reliable and ordered (aiortc ICE, STUN unless disabled)",
-        extra="webrtc",
-    ),
-    _m("webrtcu", "webrtc", "WebRTC data channel, unreliable and unordered", extra="webrtc"),
+    _m("quic", "quic", "QUIC stream on a verified LAN UDP path, reusing its socket"),
+    _m("quicdg", "quic", "QUIC DATAGRAM frames (RFC 9221) on the QUIC path"),
+    _m("quic-punch", "quic", "QUIC stream on a hole-punched UDP path, reusing its socket"),
+    _m("webrtc", "webrtc", "WebRTC data channel, reliable and ordered (aiortc ICE, STUN unless disabled)"),
+    _m("webrtcu", "webrtc", "WebRTC data channel, unreliable and unordered"),
     # reachability and last resort
     _m("icmp", "icmp", "ICMP echo with a payload (reachability only, no admin rights)", carries=False),
-    _m("wifi-direct", "tcp", "Wi-Fi Direct group formed through WinRT, then TCP over it", extra="wifidirect"),
     _m("relay", "tcp", "Through a punchy relay server you run (opt-in, end-to-end encrypted)"),
     _m("turn-udp", "udp", "Through a TURN server (RFC 8656), UDP to the server (opt-in)"),
     _m("turn-tcp", "udp", "Through a TURN server, TCP to the server, UDP relay (opt-in)"),
@@ -135,7 +129,7 @@ METHOD_NAMES: tuple[str, ...] = tuple(m.name for m in METHODS)
 _BY_NAME = {m.name: m for m in METHODS}
 
 CATALOGUE: dict[str, str] = {
-    # client2same.py set, in catalogue order
+    # same-network probes
     "same:tcp": "tcp-host",
     "same:tcp6ll": "tcp-ll",
     "same:tcp6": "tcp-ipv6",
@@ -163,7 +157,7 @@ CATALOGUE: dict[str, str] = {
     "same:webrtc": "webrtc",
     "same:webrtcu": "webrtcu",
     "same:icmp": "icmp",
-    # client2diff.py set, in catalogue order
+    # cross-network probes
     "diff:udp-host": "udp-host",
     "diff:udp-public": "udp-public",
     "diff:udp-overlay": "udp-overlay",
@@ -190,10 +184,10 @@ CATALOGUE: dict[str, str] = {
     "diff:webrtc": "webrtc",
     "diff:webrtcu": "webrtcu",
 }
-"""Every entry of the source catalogue (52: 27 same-network, 25 cross-network) and the punchy
-method that implements it. Entries that did the same thing in both sets (``same:tcp`` and
-``diff:tcp-host``) map to one method. The catalogue has no Bluetooth entries; the source app's
-Bluetooth transport is out of scope (punchy is Wi-Fi and IP only)."""
+"""The link-probe catalogue (52 probes: 27 same-network, 25 cross-network) and the punchy
+method that covers each probe. Probes that do the same thing in both sets (``same:tcp`` and
+``diff:tcp-host``) map to one method. There are no Bluetooth probes: punchy is Wi-Fi and IP
+only."""
 
 THIRD_PARTY: dict[str, str] = {
     "udp-teredo": "Teredo: a Teredo server and relays (often Microsoft's) may carry the traffic",

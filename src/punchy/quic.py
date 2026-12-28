@@ -1,6 +1,7 @@
-"""QUIC on a punched UDP path (``pip install punchy[quic]``, uses aioquic).
+"""QUIC on a punched UDP path (uses aioquic).
 
-Enabled with ``Config(quic=True)`` on both sides. Once a UDP path is verified, the controlling
+On by default; ``Config(quic=False)`` turns it off. The engine imports this module on a
+background thread, so aioquic never holds up the event loop. Once a UDP path is verified, the controlling
 side opens a QUIC connection on the very socket and address that path uses (the NAT pinhole
 is already open), so no extra punching is needed. punchy's UDP packets and QUIC packets share
 the socket and are told apart by their first byte (RFC 9443).
@@ -34,12 +35,12 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from ..netinfo import addr_key
-from ..paths import FrameReader, Path, clock, fmt_addr
+from .netinfo import addr_key
+from .paths import FrameReader, Path, clock, fmt_addr
 
 if TYPE_CHECKING:
-    from ..engine import Agent
-    from ..udp import UdpEndpoint
+    from .engine import Agent
+    from .udp import UdpEndpoint
 
 ALPN = "punchy/1"
 _LEN = 4
@@ -296,7 +297,7 @@ class QuicManager:
     def _datagram_size(addr: Any) -> int:
         """QUIC packet size for a peer address: big on loopback, a full Ethernet payload on a
         LAN, 1200 bytes across the Internet (aioquic spends about 200 us per packet)."""
-        from ..netinfo import addr_type
+        from .netinfo import addr_type
 
         kind = addr_type(str(addr[0]))
         if kind == "loopback":

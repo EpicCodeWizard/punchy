@@ -2,7 +2,7 @@
 
 punchy is a Python library that connects two programs directly (peer to peer) and gives them an encrypted link for messages, streams and datagrams.
 
-Each side makes an offer, and you carry the offers across any way you like. `connect()` then starts all 55 connection methods at the same time. They cover LAN, IPv6, LAN discovery, router port mapping, UDP and TCP hole punching, port prediction, birthday probing, TLS/HTTP/WebSocket wrappers, QUIC and WebRTC.
+Each side makes an offer, and you carry the offers across any way you like. `connect()` then starts all 54 connection methods at the same time. They cover LAN, IPv6, LAN discovery, router port mapping, UDP and TCP hole punching, port prediction, birthday probing, TLS/HTTP/WebSocket wrappers, QUIC and WebRTC.
 
 The first path that works carries the rest of the setup. Each working method is then speed tested, and the link moves to the fastest.
 
@@ -14,16 +14,13 @@ When a path drops, traffic moves to the next one without losing data. Every path
 pip install punchy
 ```
 
-Python 3.10 or newer, on Windows, macOS or Linux. The core needs only `cryptography` and `ifaddr`. Optional extras:
+Python 3.10 or newer, on Windows, macOS or Linux. punchy depends on `cryptography`, `ifaddr`, `aioquic` (QUIC), `aiortc` (WebRTC) and `zeroconf` (Bonjour), so QUIC, WebRTC and mDNS work out of the box. Optional extras:
 
 | Extra | Adds |
 |---|---|
-| `punchy[quic]` | QUIC on the punched UDP socket (`aioquic`) |
-| `punchy[webrtc]` | WebRTC data channels (`aiortc`) |
-| `punchy[mdns]` | Bonjour / DNS-SD discovery (`zeroconf`) |
 | `punchy[qr]` | Offers as QR codes (`segno`) |
 | `punchy[acoustic]` | Offers over sound (`ggwave`, `sounddevice`) |
-| `punchy[wifidirect]` | Wi-Fi Direct groups on Windows (WinRT packages) |
+| `punchy[uvloop]` | The uvloop event loop on macOS and Linux |
 | `punchy[all]` | All of the above |
 
 ## Quick start
@@ -44,7 +41,7 @@ import asyncio
 import punchy
 
 async def main():
-    link = punchy.Link()                     # options as kwargs, e.g. use_public_stun=True, methods=..., timeout=10
+    link = punchy.Link()                     # options as kwargs, e.g. debug=True, methods=..., timeout=10
     offer = await link.generate_offer()      # -> Offer (.to_string(), Offer.from_string(), .to_qr())
     print(offer.to_string())                 # deliver this to the peer, get theirs back
     remote_offer = input("peer offer: ")
@@ -84,16 +81,16 @@ link.close()
    - every candidate (host, STUN-mapped, router-mapped, relayed)
    - the NAT type and port predictions
    - listener ports, including the simultaneous-open port
-   - TLS and QUIC certificate fingerprints, and a WebRTC SDP offer
+   - TLS and QUIC certificate fingerprints, and the WebRTC SDP offer if it is ready by then
    - capabilities
 
    The string form is versioned, compressed and URL-safe, about 1 to 2 KB.
-2. **Race.** `connect(remote_offer)` starts every method at once. UDP checks retransmit at 0, 50, 100, 200 ms and onward. TCP dials every candidate. Discovery, wrappers, hole punching and the extras run in parallel.
-3. **First path.** The first verified path makes the link usable, and `connect` returns. That path then carries the rest of the setup: late candidates, port predictions, the WebRTC answer and the speed-test verdict. It also carries the address the peer saw this side at, which works as a reflexive address without STUN.
+2. **Race.** `connect(remote_offer)` starts every method at once. UDP checks retransmit at 0, 50, 100, 200 ms and onward. TCP dials every candidate. Discovery, wrappers, hole punching, QUIC and WebRTC run in parallel.
+3. **First path.** The first verified path makes the link usable, and `connect` returns. That path then carries the rest of the setup: late candidates, port predictions, the WebRTC offer and answer, and the speed-test verdict. It also carries the address the peer saw this side at, which works as a reflexive address without STUN.
 4. **Speed test.** One side (the higher peer id) measures each working method's best path. It takes the median of 5 echoes for latency and times 2 MB of goodput. It moves the link to the fastest and tells the peer, so both sides send on the same path. Paths within 10% throughput of each other are ordered by latency. A path only replaces the current one if it is at least 10% faster.
 5. **Background.** Every path gets keepalives. If the active path stops acknowledging, traffic moves to the next one at once. If every path drops, the link re-races all methods for `recover_time` seconds. Failed methods are retried, and paths re-measured, every `retest_interval` seconds.
 
-Exactly one side is the WebRTC offerer: the lower peer id. Its SDP offer rides in its offer, and the answer goes over the first path. If WebRTC cannot join the initial race because of that second round, it joins right after and still takes part in the speed test.
+QUIC, WebRTC and Bonjour are on by default. Their libraries (`aioquic`, `aiortc`, `zeroconf`) load on a background thread, and WebRTC builds its SDP offer in the background, so none of them delays the offer or the first path. Exactly one side is the WebRTC offerer: the lower peer id. Its SDP offer rides in its offer when it is ready in time, and otherwise follows over the first path, like the answer. WebRTC then joins after the first path and still takes part in the speed test. Pass `quic=False` or `webrtc=False` to leave them out.
 
 ## Methods
 
@@ -134,7 +131,7 @@ Every method, in the order punchy lists them. Each one runs in parallel with the
 | `tcp-lowttl` | tcp | TCP simultaneous open with a low-TTL first SYN that only opens the local NAT | on |
 | `tcp-inbound` | tcp | TCP connection the peer opened to this side's listener | on |
 | `tfo` | tcp | TCP with TCP Fast Open switched on (data in the SYN where the OS supports it) | on |
-| `bonjour` | tcp | mDNS/DNS-SD service discovery (zeroconf), then TCP | needs `punchy[mdns]` |
+| `bonjour` | tcp | mDNS/DNS-SD service discovery (zeroconf), then TCP | on |
 | `mdnsname` | tcp | mDNS <host>.local resolution by the OS, then TCP | on |
 | `llmnr` | tcp | LLMNR name query (224.0.0.252:5355), then TCP | on |
 | `netbios` | tcp | NetBIOS name query (UDP 137 broadcast), then TCP | on |
@@ -145,80 +142,24 @@ Every method, in the order punchy lists them. Each one runs in parallel with the
 | `https` | tcp | HTTP/1.1 upgrade inside TLS, pinned certificate | on |
 | `ws` | tcp | WebSocket (binary messages) | on |
 | `wss` | tcp | WebSocket over TLS, pinned certificate | on |
-| `quic` | quic | QUIC stream on a verified LAN UDP path, reusing its socket | `quic=True`, needs `punchy[quic]` |
-| `quicdg` | quic | QUIC DATAGRAM frames (RFC 9221) on the QUIC path | `quic=True`, needs `punchy[quic]` |
-| `quic-punch` | quic | QUIC stream on a hole-punched UDP path, reusing its socket | `quic=True`, needs `punchy[quic]` |
-| `webrtc` | webrtc | WebRTC data channel, reliable and ordered (aiortc ICE, STUN unless disabled) | `webrtc=True`, needs `punchy[webrtc]` |
-| `webrtcu` | webrtc | WebRTC data channel, unreliable and unordered | `webrtc=True`, needs `punchy[webrtc]` |
+| `quic` | quic | QUIC stream on a verified LAN UDP path, reusing its socket | on (`quic=False` turns it off) |
+| `quicdg` | quic | QUIC DATAGRAM frames (RFC 9221) on the QUIC path | on (`quic=False` turns it off) |
+| `quic-punch` | quic | QUIC stream on a hole-punched UDP path, reusing its socket | on (`quic=False` turns it off) |
+| `webrtc` | webrtc | WebRTC data channel, reliable and ordered (aiortc ICE, STUN unless disabled) | on (`webrtc=False` turns it off) |
+| `webrtcu` | webrtc | WebRTC data channel, unreliable and unordered | on (`webrtc=False` turns it off) |
 | `icmp` | icmp | ICMP echo with a payload (reachability only, no admin rights) | on |
-| `wifi-direct` | tcp | Wi-Fi Direct group formed through WinRT, then TCP over it | off (opt-in) |
 | `relay` | tcp | Through a punchy relay server you run (opt-in, end-to-end encrypted) | off (external data path) |
 | `turn-udp` | udp | Through a TURN server (RFC 8656), UDP to the server (opt-in) | off (external data path) |
 | `turn-tcp` | udp | Through a TURN server, TCP to the server, UDP relay (opt-in) | off (external data path) |
 | `tunnel` | signaling | Last resort: data over the live signaling channel you supplied (end-to-end encrypted) | off (opt-in) |
 
-`udp-*` methods carry the reliable channel over punchy's own ARQ (or QUIC when `quic=True`), plus native datagrams. `tcp-*` methods carry the reliable channel natively and send datagrams reliably (emulated). `top()` and `test_methods()` report which kind each path uses.
+`udp-*` methods carry the reliable channel over punchy's own ARQ, plus native datagrams. The QUIC methods run on the same UDP sockets and count as paths of their own. `tcp-*` methods carry the reliable channel natively and send datagrams reliably (emulated). `top()` and `test_methods()` report which kind each path uses.
 
-### Mapping to the source catalogue
+### Link-probe catalogue
 
-punchy ports the 52-entry link-probe catalogue: 27 same-network entries and 25 cross-network entries. Entries that did the same thing in both sets map to one punchy method. `tests/test_units.py::test_every_catalogue_entry_is_implemented` fails if any entry has no implementation.
+`punchy.CATALOGUE` lists 52 link probes, 27 for peers on the same network and 25 for peers on different networks, and maps each to the punchy method that covers it. Probes that do the same thing in both sets map to one method. `punchy methods --catalogue` prints it, and `tests/test_units.py::test_every_catalogue_entry_is_implemented` fails if any probe has no implementation.
 
-| Catalogue id | punchy method | Implemented by |
-|---|---|---|
-| `same:tcp` | `tcp-host` | `Agent._tcp_connect` |
-| `same:tcp6ll` | `tcp-ll` | `Agent._tcp_connect` |
-| `same:tcp6` | `tcp-ipv6` | `Agent._tcp_connect` |
-| `same:tfo` | `tfo` | `Agent._wrapped` |
-| `same:udp` | `udp-host` | `Agent._udp_checks` |
-| `same:udp6ll` | `udp-ll` | `Agent._udp_checks` |
-| `same:udp6` | `udp-ipv6` | `Agent._udp_checks` |
-| `same:bcast` | `bcast` | `Agent._broadcast` |
-| `same:dbcast` | `dbcast` | `Agent._broadcast` |
-| `same:mcast4` | `mcast4` | `Agent._multicast` |
-| `same:mcast6` | `mcast6` | `Agent._multicast` |
-| `same:bonjour` | `bonjour` | `Agent._bonjour` |
-| `same:mdnsname` | `mdnsname` | `Agent._by_name` |
-| `same:llmnr` | `llmnr` | `Agent._by_name` |
-| `same:netbios` | `netbios` | `Agent._by_name` |
-| `same:ssdp` | `ssdp` | `Agent._search` |
-| `same:wsd` | `wsd` | `Agent._search` |
-| `same:tls` | `tls` | `Agent._wrapped` |
-| `same:http` | `http` | `Agent._wrapped` |
-| `same:https` | `https` | `Agent._wrapped` |
-| `same:ws` | `ws` | `Agent._wrapped` |
-| `same:wss` | `wss` | `Agent._wrapped` |
-| `same:quic` | `quic` | `punchy.extras.quic.QuicManager.on_udp_path` |
-| `same:quicdg` | `quicdg` | `punchy.extras.quic.QuicManager._probe_datagram` |
-| `same:webrtc` | `webrtc` | `punchy.extras.webrtc.WebRtcManager._await` |
-| `same:webrtcu` | `webrtcu` | `punchy.extras.webrtc.WebRtcManager._await` |
-| `same:icmp` | `icmp` | `Agent._icmp` |
-| `diff:udp-host` | `udp-host` | `Agent._udp_checks` |
-| `diff:udp-public` | `udp-public` | `Agent._udp_checks` |
-| `diff:udp-overlay` | `udp-overlay` | `Agent._udp_checks` |
-| `diff:udp-ipv6` | `udp-ipv6` | `Agent._udp_checks` |
-| `diff:udp-teredo` | `udp-teredo` | `Agent._udp_checks` |
-| `diff:udp-srflx` | `udp-srflx` | `Agent._udp_checks` |
-| `diff:udp-upnp` | `udp-upnp` | `Agent._udp_checks` |
-| `diff:udp-natpmp` | `udp-natpmp` | `Agent._udp_checks` |
-| `diff:udp-pcp` | `udp-pcp` | `Agent._udp_checks` |
-| `diff:udp-predict` | `udp-predict` | `Agent._predict` |
-| `diff:udp-birthday` | `udp-birthday` | `Agent._birthday` |
-| `diff:tcp-host` | `tcp-host` | `Agent._tcp_connect` |
-| `diff:tcp-public` | `tcp-public` | `Agent._tcp_connect` |
-| `diff:tcp-overlay` | `tcp-overlay` | `Agent._tcp_connect` |
-| `diff:tcp-ipv6` | `tcp-ipv6` | `Agent._tcp_connect` |
-| `diff:tcp-teredo` | `tcp-teredo` | `Agent._tcp_connect` |
-| `diff:tcp-pp` | `tcp-pp` | `Agent._tcp_connect` |
-| `diff:tcp-upnp` | `tcp-upnp` | `Agent._tcp_connect` |
-| `diff:tcp-natpmp` | `tcp-natpmp` | `Agent._tcp_connect` |
-| `diff:tcp-pcp` | `tcp-pcp` | `Agent._tcp_connect` |
-| `diff:tcp-simopen` | `tcp-simopen` | `Agent._simopen` |
-| `diff:tcp-lowttl` | `tcp-lowttl` | `Agent._simopen` |
-| `diff:quic-punch` | `quic-punch` | `punchy.extras.quic.QuicManager.on_udp_path` |
-| `diff:webrtc` | `webrtc` | `punchy.extras.webrtc.WebRtcManager._await` |
-| `diff:webrtcu` | `webrtcu` | `punchy.extras.webrtc.WebRtcManager._await` |
-
-punchy also implements these methods, which are not in that catalogue: `udp-prflx`, `udp-hairpin`, `tcp-hairpin`, `tcp-inbound`, `wifi-direct`, `relay`, `turn-udp`, `turn-tcp` and `tunnel`.
+These methods go beyond the catalogue: `udp-prflx`, `udp-hairpin`, `tcp-hairpin`, `tcp-inbound`, `relay`, `turn-udp`, `turn-tcp` and `tunnel`.
 
 Excluded: Bluetooth (BLE GATT, RFCOMM, L2CAP CoC, PAN). punchy is Wi-Fi and IP only.
 
@@ -238,6 +179,7 @@ Excluded: Bluetooth (BLE GATT, RFCOMM, L2CAP CoC, PAN). punchy is Wi-Fi and IP o
 | `link.is_connected`, `link.path`, `link.paths`, `link.report`, `link.stats` | State and the per-method report (status, connect time, latency, throughput, error). |
 | `link.use_method(name)` | Pin reliable traffic to one method's path. |
 | `link.sas` | Six digits both sides show. If they match, nobody is in the middle. |
+| `punchy.Link(debug=True)` | Log the connect, speed tests, path switches and recovery through `logging` (see below). |
 
 Reliable data is numbered at the link layer, above the paths. The receiver orders and de-duplicates by sequence number and acknowledges about every 256 KB or 20 ms.
 
@@ -262,6 +204,23 @@ await session.close()
 ```
 
 The standalone helpers `punchy.gather_local_candidates()`, `punchy.discover_nat()`, `punchy.map_router_ports()` and `punchy.predict_ports()` work without a link.
+
+## Debug logging
+
+Pass `debug=True` to `punchy.Link(...)`, `punchy.sync.Link(...)` or `punchy.connect(...)` to see what a connect does:
+
+```python
+link = punchy.Link(debug=True)
+```
+
+punchy logs through the standard `logging` module, under the `punchy` logger (`punchy.engine`, `punchy.session`, `punchy.link`). Each line starts with a short id of the link, so two links in one process are easy to tell apart. It covers candidate gathering, the NAT type and STUN answers, router port mappings, each method's start, result and connect time, the first path, every speed test (Mbit/s and latency), the ranking, path switches, failover, recovery and the periodic re-test with its 10% margin.
+
+- `debug=True` sets the `punchy` logger to DEBUG. If neither it nor the root logger has a handler, it also prints to stderr with the time in milliseconds, logger name and level.
+- `debug=logging.INFO` (any level) sets that level instead.
+- `debug=some_logger` sends punchy's records to your `logging.Logger`.
+- `debug=False` (the default) prints nothing. punchy only adds a `NullHandler`, so your own `logging` setup still decides what shows, for example `logging.getLogger("punchy").setLevel(logging.DEBUG)`.
+
+Keys, secrets and whole offers are never logged. Candidate addresses are.
 
 ## Servers and defaults
 
@@ -307,7 +266,7 @@ With a live channel, use `link = await punchy.connect(signaling, **options)`. Ca
 ```bash
 punchy doctor                 # interfaces, NAT type, router support (NAT-PMP, PCP, UPnP), likely methods
 punchy doctor --no-public-stun --json
-punchy methods --catalogue    # every method, and the source catalogue mapping
+punchy methods --catalogue    # every method, and the link-probe catalogue
 punchy chat                   # swap offers by copy-paste, then chat; /top shows the fastest methods
 punchy rendezvous --port 7600 # signaling server (plus a STUN responder on the same UDP port)
 punchy relay --port 7601      # self-hosted relay for peers that opt in with relays=[...]
@@ -327,8 +286,7 @@ punchy bench                  # loopback benchmark
 | TCP Fast Open | Yes | Plain TCP fallback | Yes | Yes | Plain TCP fallback |
 | TCP simultaneous open | Yes | Yes | Yes | Yes | Yes |
 | ICMP echo without admin | Yes (IcmpSendEcho) | Yes | If `ping_group_range` allows | Usually | No |
-| QUIC, WebRTC extras | Yes | Yes | Yes | If the wheels build | No |
-| Wi-Fi Direct | Yes (WinRT, PC to PC or Android) | No | No (root only) | No | No |
+| QUIC, WebRTC | Yes | Yes | Yes | If the wheels build | No |
 
 | Network situation | What usually works |
 |---|---|
@@ -404,14 +362,13 @@ On loopback the fastest path was a TCP path in every run, and the speed test pic
 - Datagrams are dropped during a path switch, and are not retransmitted.
 - On Windows, the first broadcast, multicast or listening socket may trigger a firewall prompt. Without permission, inbound methods fail and outbound ones still work.
 - `aiortc` (WebRTC) is slow and CPU-bound; it is there for its independent ICE, not for speed.
-- Wi-Fi Direct is Windows only, and was not tested against a second device here.
 - The TURN client was tested against a minimal TURN server in the test suite, not against coturn or a hosted TURN service.
 
 ## Development
 
 ```bash
 python -m venv .venv && . .venv/bin/activate   # .venv\Scripts\activate on Windows
-pip install -e ".[dev,quic,webrtc,mdns,qr]"
+pip install -e ".[dev,qr]"
 python -m pytest -q -rs   # loopback end-to-end tests; skips explain what this machine lacks
 ruff check src tests && mypy
 python benchmarks/bench.py --quick
