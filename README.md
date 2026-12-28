@@ -377,6 +377,10 @@ On loopback the fastest path was a TCP path in every run, and the speed test pic
 - `aiortc` (WebRTC) is slow and CPU-bound; it is there for its independent ICE, not for speed.
 - The TURN client was tested against a minimal TURN server in the test suite, not against coturn or a hosted TURN service.
 
+## Getting help and contributing
+
+Questions and bug reports go to [Github issues](https://github.com/EpicCodeWizard/punchy/issues). Pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) lists the checks to run and the requirements for changes, including tests for new functionality. Security problems: see [SECURITY.md](SECURITY.md).
+
 ## Development
 
 ```bash
