@@ -1,0 +1,239 @@
+"""The ``punchy`` command: diagnostics, a two-terminal chat, the rendezvous and relay helpers,
+and the benchmark."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import socket
+import sys
+from typing import Any
+
+from . import __version__, netinfo, portmap, stun
+from .config import DEFAULT_STUN
+from .methods import METHODS
+
+
+def _p(*a: Any) -> None:
+    print(*a, flush=True)
+
+
+async def doctor(args: argparse.Namespace) -> int:
+    """Print interfaces, the NAT type and what the router offers, then which methods apply."""
+    out: dict[str, Any] = {"version": __version__}
+    addrs = netinfo.local_addresses()
+    out["interfaces"] = [{"ip": a.ip, "type": a.type, "interface": a.interface} for a in addrs]
+    servers = args.stun or ([] if args.no_public_stun else list(DEFAULT_STUN))
+    sock = await _udp_endpoint()
+    try:
+        resolved = await stun.resolve_servers(servers)
+        results = []
+        for s in resolved:
+            m = await sock.stun_query(s)
+            if m is not None:
+                results.append((s, m))
+        nat = stun.classify(sock.local_port, {a.ip for a in addrs}, results)
+    finally:
+        sock.close()
+    out["nat"] = {
+        "type": nat.type,
+        "public": list(nat.mapped) if nat.mapped else None,
+        "delta": nat.delta,
+        "preserves_port": nat.preserves_port,
+        "detail": nat.detail,
+    }
+    gw = netinfo.default_gateway()
+    out["gateway"] = gw
+    router: dict[str, Any] = {}
+    if not args.no_router:
+        local = netinfo.primary_ipv4()
+        guesses = netinfo.gateway_guesses()
+        pmp = None
+        pcp = False
+        for g in guesses[:2]:
+            pmp = pmp or await portmap.natpmp_external(g)
+            if local and not pcp:
+                pcp = await portmap.pcp_announce(g, local)
+        router["natpmp"] = pmp or False
+        router["pcp"] = pcp
+        locs = await portmap.upnp_discover(local or "0.0.0.0", 1.5)
+        upnp_ext = None
+        for loc in locs:
+            svc = await portmap.upnp_service(loc)
+            if svc:
+                upnp_ext = await portmap.upnp_external_ip(*svc)
+                break
+        router["upnp"] = upnp_ext or (bool(locs) and "IGD found, no WAN service") or False
+        router["gateway6"] = portmap.default_gateway6()
+    out["router"] = router
+    v6 = any(a.type == "ipv6" for a in addrs)
+    ll6 = any(a.type == "ll" and ":" in a.ip for a in addrs)
+    expect = {
+        "same network": "udp-host, tcp-host, tls, http(s), ws(s), tfo, discovery (mDNS, SSDP, WSD, LLMNR, NetBIOS)",
+        "ipv6": "udp-ipv6, tcp-ipv6 (global IPv6 present)" if v6 else "no global IPv6 here",
+        "link-local ipv6": "udp-ll, tcp-ll" if ll6 else "no IPv6 link-local here",
+        "hole punching": {
+            "open": "no NAT: direct inbound works",
+            "cone": "udp-srflx very likely, tcp-simopen possible",
+            "symmetric": "udp-predict and udp-birthday needed; works when the peer has a cone NAT",
+            "unknown": "unclear (STUN gave one answer, or STUN is off)",
+            "blocked": "UDP to the Internet looks blocked: TCP methods, mappings or a relay only",
+        }.get(nat.type, "?"),
+        "router mappings": ", ".join(k for k, v in router.items() if v and k != "gateway6") or "none answered",
+    }
+    out["expect"] = expect
+    if args.json:
+        _p(json.dumps(out, indent=2))
+        return 0
+    _p(f"punchy {__version__} doctor")
+    _p("\ninterfaces:")
+    for a in out["interfaces"]:
+        _p(f"  {a['ip']:<40} {a['type']:<9} {a['interface']}")
+    _p(f"\nNAT: {nat.type}  public {':'.join(map(str, nat.mapped)) if nat.mapped else '?'}  ({nat.detail})")
+    _p(f"gateway: {gw or '?'}")
+    if router:
+        _p(
+            f"router: NAT-PMP {router['natpmp'] or 'no'}, PCP {'yes' if router['pcp'] else 'no'}, "
+            f"UPnP-IGD {router['upnp'] or 'no'}, IPv6 gateway {router['gateway6'] or '?'}"
+        )
+    _p("\nwhat to expect:")
+    for k, v in expect.items():
+        _p(f"  {k:<16} {v}")
+    _p(f"\n{len(METHODS)} methods available; see `punchy methods`.")
+    return 0
+
+
+async def _udp_endpoint() -> Any:
+    from .udp import UdpEndpoint
+
+    return await UdpEndpoint.bind(socket.AF_INET, 0)
+
+
+def methods(args: argparse.Namespace) -> int:
+    from .methods import CATALOGUE
+
+    for m in METHODS:
+        _p(f"{m.name:<14} {m.transport:<9} {m.description}{'  [extra: ' + m.extra + ']' if m.extra else ''}")
+    if args.catalogue:
+        _p("\nsource catalogue -> punchy method:")
+        for k, v in CATALOGUE.items():
+            _p(f"  {k:<18} {v}")
+    return 0
+
+
+async def chat(args: argparse.Namespace) -> int:
+    """Swap offers by copy-paste, connect, then pipe stdin lines to the peer."""
+    from .link import Link
+
+    kw: dict[str, Any] = {"use_public_stun": not args.no_public_stun}
+    if args.psk:
+        kw["psk"] = args.psk
+    link = Link(**kw)
+    offer = await link.generate_offer()
+    _p("\nyour offer (give it to the other side):\n")
+    _p(offer.to_string())
+    _p("\npaste the other side's offer and press Enter:")
+    loop = asyncio.get_running_loop()
+    remote = (await loop.run_in_executor(None, sys.stdin.readline)).strip()
+    await link.connect(remote)
+    _p(f"\nconnected over {link.path}; codes {link.sas} (compare with the peer)")
+
+    async def reader() -> None:
+        async for msg in link:
+            _p(f"peer> {msg.decode(errors='replace')}")
+
+    task = asyncio.create_task(reader())
+    try:
+        while True:
+            line = await loop.run_in_executor(None, sys.stdin.readline)
+            if not line:
+                break
+            if line.strip() == "/top":
+                if link.agent.keys and link.agent.keys.controlling:
+                    await link.test_methods()
+                for row in link.top(5):
+                    _p(f"  {row}")
+                continue
+            await link.send(line.rstrip("\n").encode())
+    finally:
+        task.cancel()
+        await link.close()
+    return 0
+
+
+async def rendezvous(args: argparse.Namespace) -> int:
+    from .server import RendezvousServer
+
+    srv = RendezvousServer(args.host, args.port, stun_server=not args.no_stun)
+    await srv.start()
+    _p(f"punchy rendezvous (signaling only) on {args.host}:{srv.port}; STUN {'off' if args.no_stun else 'on'}")
+    await srv.serve_forever()
+    return 0
+
+
+async def relay(args: argparse.Namespace) -> int:
+    from .server import RelayServer
+
+    srv = RelayServer(args.host, args.port)
+    await srv.start()
+    _p(f"punchy relay on {args.host}:{srv.port}; peers opt in with relays=['punchy://<this host>:{srv.port}']")
+    await srv.serve_forever()
+    return 0
+
+
+async def bench(args: argparse.Namespace) -> int:
+    from .bench import run
+
+    await run(args)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="punchy", description="Peer-to-peer links between any two Python programs.")
+    ap.add_argument("--version", action="version", version=f"punchy {__version__}")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    d = sub.add_parser("doctor", help="show interfaces, NAT type, router support and likely methods")
+    d.add_argument("--stun", action="append", help="your own STUN server host:port (repeatable)")
+    d.add_argument("--no-public-stun", action="store_true", help="do not ask public STUN servers")
+    d.add_argument("--no-router", action="store_true", help="skip NAT-PMP, PCP and UPnP checks")
+    d.add_argument("--json", action="store_true")
+
+    m = sub.add_parser("methods", help="list every connection method")
+    m.add_argument("--catalogue", action="store_true", help="also print the source catalogue mapping")
+
+    c = sub.add_parser("chat", help="swap offers by copy-paste and chat (type /top for the fastest methods)")
+    c.add_argument("--psk", help="pre-shared key both sides type")
+    c.add_argument("--no-public-stun", action="store_true")
+
+    r = sub.add_parser("rendezvous", help="run a rendezvous server (signaling only, never data)")
+    r.add_argument("--host", default="0.0.0.0")
+    r.add_argument("--port", type=int, default=7600)
+    r.add_argument("--no-stun", action="store_true", help="do not answer STUN on the same UDP port")
+
+    rl = sub.add_parser("relay", help="run a relay server (an opt-in data path for your own peers)")
+    rl.add_argument("--host", default="0.0.0.0")
+    rl.add_argument("--port", type=int, default=7601)
+
+    b = sub.add_parser("bench", help="loopback benchmark: connect time, latency, throughput per method")
+    b.add_argument("--bytes", type=int, default=32 << 20, help="bytes per throughput test")
+    b.add_argument("--quick", action="store_true", help="smaller transfers")
+    b.add_argument("--json", action="store_true")
+    b.add_argument("--repeat", type=int, default=3, help="runs per throughput test (the median is shown)")
+
+    args = ap.parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING, format="%(message)s")
+    if args.cmd == "methods":
+        return methods(args)
+    fn = {"doctor": doctor, "chat": chat, "rendezvous": rendezvous, "relay": relay, "bench": bench}[args.cmd]
+    try:
+        return asyncio.run(fn(args))
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
