@@ -2,6 +2,18 @@
 
 All notable changes to punchy are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-28
+
+### Changed
+
+- `punchy[acoustic]` no longer depends on the `ggwave` package, which ships only C++ source and needed a compiler on every system. punchy now carries its own pure Python and numpy port of the ggwave protocol (`punchy.extras._ggwave`), so the extra is just `numpy` and `sounddevice`. Its output is sample-for-sample identical to ggwave 0.4.3 for protocols 0 to 8, and it decodes everything ggwave decodes, including audio sent by real ggwave. The ggwave and Reed-Solomon MIT notices are in the module header.
+- `receive_text` decodes off the audio callback thread, so a long decode can no longer drop microphone blocks.
+- The decoder keeps partial frames between calls, so audio blocks of any size work.
+
+### Removed
+
+- The OpenSSF Scorecard badge from the README.
+
 ## [0.3.3] - 2026-12-28
 
 ### Fixed
@@ -81,6 +93,7 @@ Initial release.
 - Optional extras: QUIC, WebRTC, mDNS, Wi-Fi Direct, QR codes and acoustic signaling.
 - Unit tests, a loopback end-to-end test per method, and a benchmark script.
 
+[0.4.0]: https://pypi.org/project/punchy/0.4.0/
 [0.3.3]: https://pypi.org/project/punchy/0.3.3/
 [0.3.2]: https://pypi.org/project/punchy/0.3.2/
 [0.3.1]: https://pypi.org/project/punchy/0.3.1/

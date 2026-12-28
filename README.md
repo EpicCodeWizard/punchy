@@ -1,6 +1,5 @@
 # punchy
 
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/EpicCodeWizard/punchy/badge)](https://scorecard.dev/viewer/?uri=github.com/EpicCodeWizard/punchy)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18912/badge)](https://www.bestpractices.dev/projects/18912)
 
 punchy is a Python library that connects two programs directly (peer to peer) and gives them an encrypted link for messages, streams and datagrams.
@@ -26,9 +25,11 @@ Optional extras:
 | Extra | Adds |
 |---|---|
 | `punchy[qr]` | Offers as QR codes (`segno`) |
-| `punchy[acoustic]` | Offers over sound (`ggwave`, `sounddevice`) |
+| `punchy[acoustic]` | Offers over sound (`numpy`, `sounddevice`; the ggwave protocol is built in, so no compiler is needed) |
 | `punchy[uvloop]` | The uvloop event loop on macOS and Linux |
 | `punchy[all]` | All of the above |
+
+Every extra installs from wheels too. On Linux, `sounddevice` uses the system PortAudio library (`libportaudio2` on Debian and Ubuntu, `portaudio` on Fedora, Arch and Alpine); Windows and macOS wheels include it.
 
 ## Quick start
 

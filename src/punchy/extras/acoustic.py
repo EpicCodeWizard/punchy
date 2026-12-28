@@ -1,8 +1,10 @@
 """Exchange an offer or a short secret over sound (``pip install punchy[acoustic]``).
 
-Uses ggwave (a few bytes per second, robust) to play and listen through the default speaker
-and microphone. Offers are long, so they are sent as numbered chunks and reassembled; for a
-quicker bootstrap send only a room name and pre-shared key, then use any signaling helper.
+Speaks the ggwave protocol (a few bytes per second, robust) through the default speaker and
+microphone. The protocol is a pure Python port (:mod:`punchy.extras._ggwave`), so only numpy
+and sounddevice are needed, and it talks to other ggwave apps. Offers are long, so they are
+sent as numbered chunks and reassembled; for a quicker bootstrap send only a room name and
+pre-shared key, then use any signaling helper.
 
     text = await punchy.extras.acoustic.receive_text()   # on one side
     await punchy.extras.acoustic.send_text("pno1....")   # on the other
@@ -15,12 +17,6 @@ from typing import Any
 
 CHUNK = 120
 SAMPLE_RATE = 48000
-
-
-def _gg() -> Any:
-    import ggwave
-
-    return ggwave
 
 
 def encode_chunks(text: str) -> list[str]:
@@ -49,14 +45,13 @@ def decode_chunks(chunks: list[str]) -> str | None:
 
 async def send_text(text: str, *, protocol: int = 1, volume: int = 20) -> None:
     """Play ``text`` (chunked) through the speaker."""
-    import numpy as np
     import sounddevice as sd
 
-    gg = _gg()
+    from punchy.extras import _ggwave
+
     loop = asyncio.get_running_loop()
     for chunk in encode_chunks(text):
-        wave = gg.encode(chunk, protocolId=protocol, volume=volume)
-        samples = np.frombuffer(wave, dtype="float32")
+        samples = _ggwave.encode(chunk, protocol, volume)
 
         def play(s: Any = samples) -> None:
             sd.play(s, SAMPLE_RATE)
@@ -68,25 +63,29 @@ async def send_text(text: str, *, protocol: int = 1, volume: int = 20) -> None:
 
 async def receive_text(timeout: float = 120.0) -> str:
     """Listen on the microphone until a full chunked text has arrived."""
-    import numpy as np
     import sounddevice as sd
 
-    gg = _gg()
+    from punchy.extras import _ggwave
+
     loop = asyncio.get_running_loop()
-    inst = gg.init()
-    chunks: list[str] = []
-    done: asyncio.Future[str] = loop.create_future()
+    blocks: asyncio.Queue[Any] = asyncio.Queue()
+    decoder = _ggwave.Decoder()
 
     def callback(indata: Any, frames: int, time_info: Any, status: Any) -> None:
-        res = gg.decode(inst, np.asarray(indata, dtype="float32").tobytes())
-        if res:
-            chunks.append(res.decode(errors="replace"))
-            full = decode_chunks(chunks)
-            if full is not None and not done.done():
-                loop.call_soon_threadsafe(done.set_result, full)
+        # decoding a finished message takes tens of milliseconds, too long for the audio thread
+        loop.call_soon_threadsafe(blocks.put_nowait, indata[:, 0].copy())
+
+    async def listen() -> str:
+        chunks: list[str] = []
+        while True:
+            block = await blocks.get()
+            res = await loop.run_in_executor(None, decoder.decode, block)
+            while res is not None:
+                chunks.append(res.decode(errors="replace"))
+                full = decode_chunks(chunks)
+                if full is not None:
+                    return full
+                res = decoder.decode(())
 
     with sd.InputStream(channels=1, samplerate=SAMPLE_RATE, dtype="float32", blocksize=1024, callback=callback):
-        try:
-            return await asyncio.wait_for(done, timeout)
-        finally:
-            gg.free(inst)
+        return await asyncio.wait_for(listen(), timeout)

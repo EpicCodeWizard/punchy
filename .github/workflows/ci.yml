@@ -108,12 +108,13 @@ jobs:
       - name: Install with wheels only
         shell: bash
         run: |
-          python -m pip install --only-binary :all: ${{ matrix.allow_source && format('--no-binary {0}', matrix.allow_source) || '' }} "$(ls dist/*.whl)[qr]"
+          python -m pip install --only-binary :all: ${{ matrix.allow_source && format('--no-binary {0}', matrix.allow_source) || '' }} "$(ls dist/*.whl)[qr,acoustic]"
       - name: Import everything and run the CLI
         shell: bash
         run: |
           python -c "import punchy, aioquic, aiortc, av, zeroconf, cryptography, ifaddr, rich, segno; print(punchy.__version__)"
           punchy --help
+          python -c "import numpy as np; from punchy.extras import _ggwave as g; d = g.Decoder(); w = np.concatenate([g.encode(b'hello', 1), np.zeros(60000, np.float32)]); assert [r for i in range(0, len(w), 1024) if (r := d.decode(w[i:i + 1024]))] == [b'hello']; print('ggwave port ok')"
 
   # Alpine has no compiler here; google-crc32c has no musl wheel and installs its pure Python build
   install-alpine:
@@ -125,5 +126,5 @@ jobs:
         with:
           name: dist
           path: dist
-      - run: python -m pip install "$(ls dist/*.whl)[qr]"
+      - run: python -m pip install "$(ls dist/*.whl)[qr,acoustic]"
       - run: python -c "import punchy, aioquic, aiortc, av, zeroconf, cryptography; print(punchy.__version__)" && punchy --help

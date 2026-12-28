@@ -61,7 +61,7 @@ dependencies = [
 
 [project.optional-dependencies]
 qr = ["segno>=1.6"]
-acoustic = ["ggwave>=0.4", "sounddevice>=0.4", "numpy>=1.24"]
+acoustic = ["sounddevice>=0.4", "numpy>=1.24"]
 uvloop = ["uvloop>=0.19; sys_platform != 'win32'"]
 all = ["punchy[qr,acoustic,uvloop]"]
 dev = [
@@ -71,6 +71,8 @@ dev = [
     "mypy>=1.10",
     "build>=1.2",
     "twine>=5",
+    # the acoustic tests; sounddevice is faked there (on Linux it needs the PortAudio library)
+    "numpy>=1.24",
 ]
 
 [project.scripts]
@@ -116,5 +118,5 @@ warn_unused_ignores = false
 files = ["src/punchy"]
 
 [[tool.mypy.overrides]]
-module = ["ifaddr", "aioquic.*", "aiortc.*", "zeroconf.*", "segno.*", "ggwave", "sounddevice", "numpy", "uvloop"]
+module = ["ifaddr", "aioquic.*", "aiortc.*", "zeroconf.*", "segno.*", "sounddevice", "numpy", "uvloop"]
 ignore_missing_imports = true
