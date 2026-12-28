@@ -66,7 +66,7 @@ punchy = "punchy.cli:main"
 Homepage = "https://github.com/EpicCodeWizard/punchy"
 Repository = "https://github.com/EpicCodeWizard/punchy"
 Issues = "https://github.com/EpicCodeWizard/punchy/issues"
-Changelog = "https://github.com/EpicCodeWizard/punchy/releases"
+Changelog = "https://github.com/EpicCodeWizard/punchy/commits"
 
 [tool.hatch.version]
 path = "src/punchy/_version.py"
