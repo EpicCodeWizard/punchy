@@ -34,13 +34,27 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "cryptography>=41",
+    # cryptography 49 and later ship no wheel for Intel Macs, so pip would compile it and fail
+    # without OpenSSL and pkg-config; 48 still ships a universal2 wheel
+    "cryptography>=41; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "cryptography>=41,<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     "ifaddr>=0.2",
     "aioquic>=1.0",
-    "aiortc>=1.9",
+    # PyAV, aiortc's media library, has no wheel for Python 3.14 on Apple Silicon before macOS 13
+    # or on Intel before macOS 11, and building it needs FFmpeg. There the WebRTC method is
+    # reported as unavailable and every other method still runs.
+    "aiortc>=1.9; sys_platform != 'darwin' or python_version < '3.14' or (platform_machine == 'arm64' and platform_release >= '22') or (platform_machine == 'x86_64' and platform_release >= '20') or (platform_machine != 'arm64' and platform_machine != 'x86_64')",
+    # Newer PyAV releases raised their minimum macOS; older Macs get the last release with a
+    # wheel instead of a source build. platform_release is the Darwin version (23 = macOS 14).
+    "av<16; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release < '23' and (platform_release >= '22' or python_version < '3.14')",
+    "av<15; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release < '22' and python_version < '3.14'",
+    "av<14.2; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release < '21' and python_version < '3.14'",
+    "av<14; sys_platform == 'darwin' and platform_machine == 'x86_64' and platform_release < '20' and python_version < '3.14'",
     # aiortc 1.15, the last release for Python 3.10, stalls in the DTLS handshake with pyOpenSSL 26.5
     "pyopenssl<26.5; python_version < '3.11'",
     "zeroconf>=0.130",
+    # zeroconf 0.149 and later ship no Intel Mac wheels
+    "zeroconf<0.149; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     # the CLI's live speed test display; only the punchy command imports it
     "rich>=13.3",
 ]

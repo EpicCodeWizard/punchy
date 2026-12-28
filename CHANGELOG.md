@@ -2,6 +2,18 @@
 
 All notable changes to punchy are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.3] - 2026-12-28
+
+### Fixed
+
+- `pip install punchy` on Intel Macs no longer tries to compile `cryptography` (49 and later ship no Intel Mac wheel, so the build failed without OpenSSL and pkg-config). Intel Macs now get `cryptography` 48 and `zeroconf` 0.148, the last releases with Intel Mac wheels.
+- Apple Silicon Macs on macOS 11 to 13 and Intel Macs on macOS 10.15 get the last PyAV release with a wheel for their macOS version instead of a source build that needs FFmpeg. With Python 3.14 on those older versions, where no PyAV wheel exists, aiortc is left out and the WebRTC method reports itself as unavailable.
+
+### Added
+
+- A CI job that installs the built wheel, with source builds forbidden, on Linux x86-64 and ARM64, Windows x64 and ARM64, and macOS Apple Silicon and Intel, plus Alpine. Tests now also run on Python 3.14.
+- An install section in the README listing which systems get prebuilt wheels.
+
 ## [0.3.2] - 2026-12-28
 
 ### Added
@@ -69,6 +81,7 @@ Initial release.
 - Optional extras: QUIC, WebRTC, mDNS, Wi-Fi Direct, QR codes and acoustic signaling.
 - Unit tests, a loopback end-to-end test per method, and a benchmark script.
 
+[0.3.3]: https://pypi.org/project/punchy/0.3.3/
 [0.3.2]: https://pypi.org/project/punchy/0.3.2/
 [0.3.1]: https://pypi.org/project/punchy/0.3.1/
 [0.3.0]: https://pypi.org/project/punchy/0.3.0/

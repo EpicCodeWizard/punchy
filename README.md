@@ -17,7 +17,11 @@ When a path drops, traffic moves to the next one without losing data. Every path
 pip install punchy
 ```
 
-Python 3.10 or newer, on Windows, macOS or Linux. punchy depends on `cryptography`, `ifaddr`, `aioquic` (QUIC), `aiortc` (WebRTC) and `zeroconf` (Bonjour), so QUIC, WebRTC and mDNS work out of the box, plus `rich` for the `punchy` command's live speed test display (the library itself never imports it). Optional extras:
+Python 3.10 or newer, on Windows, macOS or Linux. punchy depends on `cryptography`, `ifaddr`, `aioquic` (QUIC), `aiortc` (WebRTC) and `zeroconf` (Bonjour), so QUIC, WebRTC and mDNS work out of the box, plus `rich` for the `punchy` command's live speed test display (the library itself never imports it).
+
+`pip install punchy` installs from prebuilt wheels on Windows (x64 and ARM64), macOS (Apple Silicon and Intel) and Linux (x86-64 and ARM64, glibc 2.28 or newer), with no compiler needed. CI checks this on every push. On Intel Macs and older macOS versions, punchy asks for the last release of `cryptography`, `zeroconf` and PyAV that still ships a wheel for that machine. With Python 3.14 on macOS 12 or older (Apple Silicon) or macOS 10.15 or older (Intel), no PyAV wheel exists, so WebRTC is skipped and the other methods still run. On Alpine, `google-crc32c` installs its pure Python build.
+
+Optional extras:
 
 | Extra | Adds |
 |---|---|
