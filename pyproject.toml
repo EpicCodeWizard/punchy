@@ -1,0 +1,111 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "punchy"
+dynamic = ["version"]
+description = "Peer-to-peer links between any two Python programs: NAT hole punching, every direct-connection method raced at once, and an encrypted async data layer"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Sarvesh Madullapalli" }]
+keywords = [
+    "p2p", "peer-to-peer", "nat-traversal", "hole-punching", "stun", "upnp", "nat-pmp", "pcp",
+    "networking", "asyncio", "relay", "ice", "udp", "tcp",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet",
+    "Topic :: System :: Networking",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
+dependencies = [
+    "cryptography>=41",
+    "ifaddr>=0.2",
+]
+
+[project.optional-dependencies]
+quic = ["aioquic>=1.0"]
+webrtc = ["aiortc>=1.9"]
+mdns = ["zeroconf>=0.130"]
+qr = ["segno>=1.6"]
+acoustic = ["ggwave>=0.4", "sounddevice>=0.4", "numpy>=1.24"]
+wifidirect = [
+    "winrt-runtime>=2.0; sys_platform == 'win32'",
+    "winrt-Windows.Devices.WiFiDirect>=2.0; sys_platform == 'win32'",
+    "winrt-Windows.Devices.Enumeration>=2.0; sys_platform == 'win32'",
+    "winrt-Windows.Networking>=2.0; sys_platform == 'win32'",
+    "winrt-Windows.Foundation>=2.0; sys_platform == 'win32'",
+    "winrt-Windows.Foundation.Collections>=2.0; sys_platform == 'win32'",
+]
+uvloop = ["uvloop>=0.19; sys_platform != 'win32'"]
+all = ["punchy[quic,webrtc,mdns,qr,acoustic,wifidirect,uvloop]"]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.5",
+    "mypy>=1.10",
+    "build>=1.2",
+    "twine>=5",
+]
+
+[project.scripts]
+punchy = "punchy.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/EpicCodeWizard/punchy"
+Repository = "https://github.com/EpicCodeWizard/punchy"
+Issues = "https://github.com/EpicCodeWizard/punchy/issues"
+Changelog = "https://github.com/EpicCodeWizard/punchy/releases"
+
+[tool.hatch.version]
+path = "src/punchy/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/punchy"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/punchy", "tests", "benchmarks", "README.md", "LICENSE", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = [
+    "network: needs Internet access (public STUN servers)",
+    "hardware: needs a radio or a real router (BLE, Bluetooth, Wi-Fi Direct, UPnP, NAT)",
+]
+filterwarnings = ["ignore::DeprecationWarning:aioquic.*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501", "SIM105", "RUF012", "B904", "SIM108", "RUF006", "B905", "B027", "SIM102"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_unused_ignores = false
+files = ["src/punchy"]
+
+[[tool.mypy.overrides]]
+module = ["ifaddr", "aioquic.*", "aiortc.*", "zeroconf.*", "segno.*", "ggwave", "sounddevice", "numpy", "winrt.*", "uvloop"]
+ignore_missing_imports = true
