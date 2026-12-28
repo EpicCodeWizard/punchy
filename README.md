@@ -1,5 +1,7 @@
 # punchy
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/EpicCodeWizard/punchy/badge)](https://scorecard.dev/viewer/?uri=github.com/EpicCodeWizard/punchy)
+
 punchy is a Python library that connects two programs directly (peer to peer) and gives them an encrypted link for messages, streams and datagrams.
 
 Each side makes an offer, and you carry the offers across any way you like. `connect()` then starts all 54 connection methods at the same time. They cover LAN, IPv6, LAN discovery, router port mapping, UDP and TCP hole punching, port prediction, birthday probing, TLS/HTTP/WebSocket wrappers, QUIC and WebRTC.
@@ -385,7 +387,25 @@ ruff check src tests && mypy
 python benchmarks/bench.py --quick
 ```
 
-Releases: push a tag like `v0.1.0`. The release workflow builds and publishes to PyPI with trusted publishing.
+Releases: bump `src/punchy/_version.py`, add the version's section to [CHANGELOG.md](CHANGELOG.md), commit, then push a matching tag such as `v0.3.2`. The release workflow fails if the tag and `_version.py` differ. It builds the wheel and sdist, attests their build provenance, waits for approval in the `pypi` environment, publishes to PyPI with trusted publishing (no API token) and PEP 740 attestations, and then creates the Github Release with the changelog notes, both files and the Sigstore bundle.
+
+## Verifying releases
+
+Every release is built from its tag by [release.yml](.github/workflows/release.yml) on Github Actions and signed with Sigstore. To check that a file came from this repository:
+
+```bash
+# PyPI's PEP 740 attestations (pip install pypi-attestations)
+pypi-attestations verify pypi --repository https://github.com/EpicCodeWizard/punchy pypi:punchy-0.3.2-py3-none-any.whl
+
+# Github build provenance for a downloaded wheel or sdist
+gh attestation verify punchy-0.3.2-py3-none-any.whl --repo EpicCodeWizard/punchy
+
+# the Github Release itself (immutable releases)
+gh release verify v0.3.2 --repo EpicCodeWizard/punchy
+gh release verify-asset v0.3.2 punchy-0.3.2-py3-none-any.whl --repo EpicCodeWizard/punchy
+```
+
+Each Github Release also has the Sigstore bundle as `punchy-X.Y.Z.intoto.jsonl`. Security issues: see [SECURITY.md](SECURITY.md).
 
 ## Security
 
