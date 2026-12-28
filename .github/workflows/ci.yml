@@ -104,7 +104,8 @@ jobs:
           path: dist
       - name: Install with wheels only
         shell: bash
-        run: python -m pip install --only-binary :all: "$(ls dist/*.whl)[qr]"
+        run: |
+          python -m pip install --only-binary :all: "$(ls dist/*.whl)[qr]"
       - name: Import everything and run the CLI
         shell: bash
         run: |
