@@ -2,7 +2,7 @@
 
 All notable changes to punchy are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
-## [0.3.2] - Unreleased
+## [0.3.2] - 2026-12-28
 
 ### Added
 
@@ -69,7 +69,7 @@ Initial release.
 - Optional extras: QUIC, WebRTC, mDNS, Wi-Fi Direct, QR codes and acoustic signaling.
 - Unit tests, a loopback end-to-end test per method, and a benchmark script.
 
-[0.3.2]: https://github.com/EpicCodeWizard/punchy/commits/master
+[0.3.2]: https://pypi.org/project/punchy/0.3.2/
 [0.3.1]: https://pypi.org/project/punchy/0.3.1/
 [0.3.0]: https://pypi.org/project/punchy/0.3.0/
 [0.2.0]: https://pypi.org/project/punchy/0.2.0/
