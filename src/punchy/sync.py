@@ -81,8 +81,10 @@ class Link:
     def connect(self, remote_offer: Offer | str | dict[str, Any], *, methods: Iterable[str] | None = None) -> None:
         self._rt.run(self._link.connect(remote_offer, methods=methods))
 
-    def test_methods(self, methods: Iterable[str] | None = None, *, nbytes: int | None = None) -> list[MethodSpeed]:
-        return self._rt.run(self._link.test_methods(methods, nbytes=nbytes))
+    def test_methods(
+        self, methods: Iterable[str] | None = None, *, nbytes: int | None = None, timeout: float | None = None
+    ) -> list[MethodSpeed]:
+        return self._rt.run(self._link.test_methods(methods, nbytes=nbytes, timeout=timeout))
 
     def top(self, n: int = 5) -> list[MethodSpeed]:
         return self._link.top(n)

@@ -174,7 +174,7 @@ Excluded: Bluetooth (BLE GATT, RFCOMM, L2CAP CoC, PAN). punchy is Wi-Fi and IP o
 | `link.on_message(fn)`, `link.on_datagram(fn)` | Callbacks, plain or async (instead of `recv`). |
 | `link.events()` | Async iterator of `path_change`, `disconnect`, `reconnect`, `retest` and `closed`. |
 | `link.on_path_change`, `link.on_disconnect`, `link.on_reconnect` | Callbacks for the same events. |
-| `await link.test_methods(methods=None)` | Speed test, then move to the fastest. |
+| `await link.test_methods(methods=None)` | Speed test, then move to the fastest. Either side may call it, even both at once: the controlling side runs one test and both sides get the same rows, `top()` and active path. Each method is measured in both directions, one at a time, and ranked by the slower one (`up_mbps`, `down_mbps`; `throughput_mbps` is the smaller). With a peer on an older punchy it falls back to measuring the caller's sending direction. |
 | `link.top(n)` | The n fastest working methods now. |
 | `link.is_connected`, `link.path`, `link.paths`, `link.report`, `link.stats` | State and the per-method report (status, connect time, latency, throughput, error). |
 | `link.use_method(name)` | Pin reliable traffic to one method's path. |

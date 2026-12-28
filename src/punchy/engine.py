@@ -22,6 +22,7 @@ import base64
 import hashlib
 import hmac
 import logging
+import os
 import random
 import socket
 import time
@@ -31,7 +32,7 @@ from typing import Any
 from . import _preload, crypto, discovery, log, netinfo, stun, wrappers
 from .candidates import Candidate
 from .config import EXTERNAL_DISABLED, Config
-from .errors import AuthError, ConnectError, SignalingError
+from .errors import AuthError, ConnectError, LinkClosed, PunchyError, SignalingError
 from .methods import METHOD_NAMES, METHODS, MethodResult, method_info
 from .paths import LinkHooks, Path, SendState, TcpPath, UdpMux, UdpPath, fmt_addr
 from .portmap import Mapping, default_gateway6, map_ports
@@ -42,6 +43,13 @@ from .transport import ByteTransport, attach_pipe
 from .udp import UdpEndpoint
 
 PROTOCOL_VERSION = 1
+FEATURES = ("rtest", "treq")
+"""Optional control messages this side understands (told to the peer when it asks):
+``rtest``, sending test data on request (``spd_send``) so the peer can measure the
+direction towards itself; ``treq``, running a speed test on the peer's request (``test_req``)."""
+FEATURE_TIMEOUT = 3.0
+"""Seconds to wait for the peer's feature list. No answer: an older punchy, which gets the
+one-direction speed test."""
 _SCHEDULE = (0.0, 0.05, 0.1, 0.2, 0.3, 0.5, 0.8)
 _PUBLIC_TCP = ("pp", "upnp", "natpmp", "pcp", "public", "srflx")
 _HOSTISH = ("host", "public", "overlay")
@@ -271,6 +279,15 @@ class Agent:
         self._gather_task: asyncio.Task[None] | None = None
         self._extras_ready = False
         self.speed: dict[str, SpeedResult] = {}
+        self.peer_features: set[str] | None = None
+        """What the peer said it understands (see :data:`FEATURES`); None until it answers,
+        empty when it never did (an older punchy)."""
+        self._feat_event = asyncio.Event()
+        self._feat_asked = False
+        self._round: asyncio.Task[list[tuple[Path, SpeedResult]]] | None = None
+        self._request: asyncio.Task[list[tuple[str, SpeedResult]] | None] | None = None
+        self._req_waits: dict[str, asyncio.Future[Message]] = {}
+        self._test_tasks: set[asyncio.Task[Any]] = set()
 
     # results ------------------------------------------------------------------------------
 
@@ -786,6 +803,22 @@ class Agent:
                 )
         elif t == "rank":
             self._apply_rank(msg)
+        elif t == "feat?":
+            self._bg(self.signal({"t": "feat", "f": list(FEATURES)}))
+        elif t == "feat":
+            self.peer_features = {f for f in msg.get("f") or [] if isinstance(f, str)}
+            self._feat_event.set()
+        elif t == "spd_send":
+            self._bg(self._on_spd_send(msg))
+        elif t == "spd_err":
+            if self.link is not None:
+                self.link._speed_pull_failed(int(msg["tid"]), str(msg.get("e") or "failed on the peer"))
+        elif t == "test_req":
+            self._bg(self._on_test_req(msg))
+        elif t == "test_done":
+            fut = self._req_waits.get(str(msg.get("id")))
+            if fut is not None and not fut.done():
+                fut.set_result(msg)
         elif isinstance(t, str) and t in self.signal_handlers:
             self.signal_handlers[t](msg)
 
@@ -1072,23 +1105,79 @@ class Agent:
                 by[p.method] = p
         return list(by.values())
 
-    async def speed_test_all(self, paths: list[Path] | None = None) -> list[tuple[Path, SpeedResult]]:
-        """Speed test every method's best path, ``config.speed_parallel`` at a time."""
+    def match_path(self, method: str) -> Path | None:
+        """This side's live path for a method name the peer used: the lowest-RTT path of that
+        method, else of the same transport kind."""
+        link = self.link
+        if link is None:
+            return None
+        live = link.path_objects()
+        cands = [p for p in live if p.method == method]
+        if not cands:
+            info = method_info(method)
+            kind = info.transport if info else ""
+            cands = [p for p in live if p.kind == kind]
+        return min(cands, key=link._rtt) if cands else None
+
+    def _bg(self, coro: Coroutine[Any, Any, Any]) -> None:
+        # kept apart from self.tasks: those are cancelled when the attempt phase ends
+        t = self.loop.create_task(coro)
+        self._test_tasks.add(t)
+        t.add_done_callback(self._test_tasks.discard)
+
+    async def peer_supports(self, feature: str, timeout: float | None = None) -> bool:
+        """True when the peer understands ``feature`` (see :data:`FEATURES`). Asks once and
+        waits up to ``timeout`` (default :data:`FEATURE_TIMEOUT`); a peer that never answers
+        is an older punchy and supports nothing."""
+        if self.peer_features is None:
+            if not self._feat_asked:
+                self._feat_asked = True
+                await self.signal({"t": "feat?"})
+            try:
+                await asyncio.wait_for(self._feat_event.wait(), FEATURE_TIMEOUT if timeout is None else timeout)
+            except asyncio.TimeoutError:
+                if self.peer_features is None:
+                    self.log.info("the peer did not list its features: an older punchy, one-direction speed tests")
+                    self.peer_features = set()
+        return feature in (self.peer_features or ())
+
+    async def speed_test_all(
+        self, paths: list[Path] | None = None, nbytes: int | None = None
+    ) -> list[tuple[Path, SpeedResult]]:
+        """Speed test every method's best path, ``config.speed_parallel`` methods at a time.
+
+        Each method is measured in both directions, one after the other (never both at
+        once): this side sends ``nbytes`` (default ``config.speed_bytes``), then the peer
+        sends as much back. ``throughput_mbps`` is the slower of the two. A peer that does not
+        understand the request (an older punchy) gets the old one-direction test.
+        """
         link = self.link
         if link is None:
             return []
         ps = paths if paths is not None else self.best_paths()
+        n = nbytes if nbytes is not None else self.cfg.speed_bytes
         sem = asyncio.Semaphore(max(1, self.cfg.speed_parallel))
+        both = bool(ps) and await self.peer_supports("rtest")
 
         async def one(p: Path) -> tuple[Path, SpeedResult]:
             async with sem:
-                r = await link.speed_test(p, self.cfg.speed_bytes)
+                r = await link.speed_test(p, n)
+                if both and r.ok:
+                    down, err = await self._reverse_test(p, n)
+                    r.down_mbps = down
+                    if down is None:
+                        r.throughput_mbps = None
+                        r.error = f"peer to this side: {err}"
+                    else:
+                        r.throughput_mbps = min(r.up_mbps or 0.0, down)
             self.speed[p.method] = r
             if self.log.isEnabledFor(logging.DEBUG):
                 self.log.debug(
-                    "speed %s: %s Mbit/s, latency %s ms%s",
+                    "speed %s: %s Mbit/s (up %s, down %s), latency %s ms%s",
                     p.method,
-                    f"{r.throughput_mbps:.1f}" if r.throughput_mbps is not None else "?",
+                    _mbps(r.throughput_mbps),
+                    _mbps(r.up_mbps),
+                    _mbps(r.down_mbps),
                     f"{r.latency_ms:.2f}" if r.latency_ms is not None else "?",
                     f" ({r.error})" if r.error else "",
                 )
@@ -1099,6 +1188,129 @@ class Agent:
             return p, r
 
         return list(await asyncio.gather(*(one(p) for p in ps)))
+
+    async def _reverse_test(self, p: Path, nbytes: int, timeout: float = 15.0) -> tuple[float | None, str]:
+        """Have the peer send ``nbytes`` on ``p``'s method and measure what arrives here."""
+        link = self.link
+        if link is None:
+            return None, "no link"
+
+        async def ask(tid: int) -> None:
+            await self.signal({"t": "spd_send", "tid": tid, "m": p.method, "n": nbytes})
+
+        try:
+            got, span = await link.speed_pull(ask, timeout)
+        except (asyncio.TimeoutError, OSError, LinkClosed) as e:
+            return None, str(e) or type(e).__name__
+        return got * 8 / max(span, 1e-4) / 1e6, ""
+
+    async def _on_spd_send(self, msg: Message) -> None:
+        link = self.link
+        try:
+            tid = int(msg["tid"])
+            n = max(0, min(int(msg.get("n") or self.cfg.speed_bytes), 1 << 30))
+        except (KeyError, TypeError, ValueError):
+            return
+        p = self.match_path(str(msg.get("m")))
+        if link is None or p is None:
+            await self.signal({"t": "spd_err", "tid": tid, "e": f"no live {msg.get('m')} path on the peer"})
+            return
+        try:
+            await link.speed_push(p, n, tid)
+        except (asyncio.TimeoutError, OSError, LinkClosed) as e:
+            await self.signal({"t": "spd_err", "tid": tid, "e": str(e) or type(e).__name__})
+
+    async def test_round(
+        self, methods: Iterable[str] | None = None, nbytes: int | None = None, settle: float = 0.0
+    ) -> list[tuple[Path, SpeedResult]]:
+        """Measure, rank and move to the fastest (:meth:`speed_test_all` plus
+        :meth:`select_fastest`). While a round runs, further calls wait for it and get its
+        result instead of starting another, whatever ``methods`` they ask for. A new round
+        first waits ``settle`` seconds, so paths still coming up can take part."""
+        if self._round is None or self._round.done():
+            want = list(methods) if methods is not None else None
+            self._round = self.loop.create_task(self._run_round(want, nbytes, settle))
+        return await asyncio.shield(self._round)
+
+    async def _run_round(
+        self, methods: list[str] | None, nbytes: int | None, settle: float = 0.0
+    ) -> list[tuple[Path, SpeedResult]]:
+        if settle > 0:
+            await asyncio.sleep(settle)
+        res = await self.speed_test_all(self.best_paths(methods), nbytes)
+        return await self.select_fastest(res)
+
+    async def _on_test_req(self, msg: Message) -> None:
+        rid = str(msg.get("id"))
+        try:
+            if self.keys is None or not self.keys.controlling:
+                raise PunchyError("the peer is not the controlling side")
+            raw = msg.get("methods")
+            methods = [m for m in raw if isinstance(m, str)] if isinstance(raw, list) else None
+            nb = msg.get("nbytes")
+            nbytes = max(1, min(int(nb), 1 << 30)) if nb is not None else None
+            self.log.debug("speed test requested by the peer")
+            settle = 0.5 if methods is None and not self.stopping else 0.0
+            ranked = await self.test_round(methods, nbytes, settle)
+        except Exception as e:
+            await self.signal({"t": "test_done", "id": rid, "err": str(e) or type(e).__name__})
+            return
+        rows = [[p.method, r.latency_ms, r.throughput_mbps, r.up_mbps, r.down_mbps, r.error] for p, r in ranked]
+        await self.signal({"t": "test_done", "id": rid, "rows": rows})
+
+    async def request_round(
+        self, methods: Iterable[str] | None = None, nbytes: int | None = None, timeout: float | None = None
+    ) -> list[tuple[str, SpeedResult]] | None:
+        """Ask the controlling peer to run :meth:`test_round` and wait for its result.
+
+        Returns ``(method, result)`` rows in the peer's ranked order, with up and down seen
+        from this side. The ranking itself arrives just before, so both sides then agree.
+        Returns None when the peer is an older punchy that does not take requests. While a
+        request is out, further calls wait for it. ``timeout`` defaults to a bound that grows
+        with the number of methods; past it, :class:`PunchyError` is raised.
+        """
+        if not await self.peer_supports("treq"):
+            return None
+        if self._request is None or self._request.done():
+            want = list(methods) if methods is not None else None
+            self._request = self.loop.create_task(self._do_request(want, nbytes, timeout))
+        return await asyncio.shield(self._request)
+
+    async def _do_request(
+        self, methods: list[str] | None, nbytes: int | None, timeout: float | None
+    ) -> list[tuple[str, SpeedResult]]:
+        if timeout is None:
+            count = len(self.best_paths(methods)) or 1
+            per = 2 * 15.0 + 10.0  # both directions plus the pings, at their worst
+            timeout = 30.0 + per * -(-count // max(1, self.cfg.speed_parallel))
+        rid = os.urandom(8).hex()
+        fut: asyncio.Future[Message] = self.loop.create_future()
+        self._req_waits[rid] = fut
+        try:
+            await self.signal({"t": "test_req", "id": rid, "methods": methods, "nbytes": nbytes})
+            try:
+                msg = await asyncio.wait_for(fut, timeout)
+            except asyncio.TimeoutError:
+                raise PunchyError(f"the controlling peer sent no speed test result within {timeout:g} s") from None
+        finally:
+            self._req_waits.pop(rid, None)
+        if msg.get("err"):
+            raise PunchyError(f"the controlling peer's speed test failed: {msg['err']}")
+        out: list[tuple[str, SpeedResult]] = []
+        for row in msg.get("rows") or []:
+            try:
+                m, lat, tp, up, down, err = row
+                out.append(
+                    (
+                        str(m),
+                        SpeedResult(
+                            str(m), _num(lat), _num(tp), error=str(err or ""), up_mbps=_num(down), down_mbps=_num(up)
+                        ),
+                    )
+                )
+            except (TypeError, ValueError):
+                continue
+        return out
 
     async def select_fastest(
         self, results: list[tuple[Path, SpeedResult]] | None = None
@@ -1152,7 +1364,9 @@ class Agent:
                 cur_r.throughput_mbps or 0,
             )
             link.set_ranking([cur, *[p for p in good if p is not cur]])
-        speeds = {p.method: [r.latency_ms, r.throughput_mbps] for p, r in ranked}
+        # [latency, throughput, up, down], up and down as seen from this side; older punchy
+        # reads only the first two
+        speeds = {p.method: [r.latency_ms, r.throughput_mbps, r.up_mbps, r.down_mbps] for p, r in ranked}
         await self.signal({"t": "rank", "order": [p.method for p in link._ranked], "speed": speeds})
         return ranked
 
@@ -1165,15 +1379,19 @@ class Agent:
         speeds: dict[str, Any] = raw if isinstance(raw, dict) else {}
         for m, v in speeds.items():
             try:
-                lat, tp = (float(v[0]) if v[0] is not None else None), (float(v[1]) if v[1] is not None else None)
+                lat, tp = _num(v[0]), _num(v[1])
+                # the peer's up is this side's down
+                up, down = (_num(v[3]), _num(v[2])) if len(v) >= 4 else (None, tp)
             except (TypeError, ValueError, IndexError):
                 continue
-            self.speed[m] = SpeedResult(m, lat, tp, error="" if tp is not None else "failed on the peer's test")
+            self.speed[m] = SpeedResult(
+                m, lat, tp, error="" if tp is not None else "failed on the peer's test", up_mbps=up, down_mbps=down
+            )
             mr = self.results.get(m)
             if mr is not None:
                 mr.latency_ms, mr.throughput_mbps = lat, tp
-        live = link.path_objects()
         ranked: list[Path] = []
+        live = link.path_objects()
         for m in order:
             cands = [p for p in live if p.method == m and p not in ranked]
             if not cands:
@@ -1272,6 +1490,11 @@ class Agent:
             return
         self._cleaned = True
         await self.stop()
+        for task in list(self._test_tasks):
+            task.cancel()
+        for fut in self._req_waits.values():
+            if not fut.done():
+                fut.cancel()
         if self._recv_task is not None:
             self._recv_task.cancel()
         for srv in self.tcp_servers:
@@ -2080,3 +2303,11 @@ IMPLEMENTATION: dict[str, str] = {
     "tunnel": "Agent._tunnel",
 }
 """Which function carries out each method (the README's mapping table is built from this)."""
+
+
+def _num(v: Any) -> float | None:
+    return float(v) if v is not None else None
+
+
+def _mbps(v: float | None) -> str:
+    return f"{v:.1f}" if v is not None else "?"

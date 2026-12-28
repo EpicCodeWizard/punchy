@@ -18,7 +18,7 @@ import os
 import statistics
 import struct
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -78,13 +78,20 @@ class PathInfo:
 
 @dataclass
 class SpeedResult:
-    """One path's speed test: median round trip and one-way goodput (sender to receiver)."""
+    """One path's speed test: median round trip and goodput.
+
+    ``throughput_mbps`` is what the path is ranked by. When both directions were measured it
+    is the slower of ``up_mbps`` (this side sending) and ``down_mbps`` (this side receiving);
+    when only this side's sending direction was measured, ``down_mbps`` is None.
+    """
 
     method: str
     latency_ms: float | None
     throughput_mbps: float | None
     bytes: int = 0
     error: str = ""
+    up_mbps: float | None = None
+    down_mbps: float | None = None
 
     @property
     def ok(self) -> bool:
@@ -348,6 +355,7 @@ class Session(LinkHooks):
         self._ranked: list[Path] = []
         self._speed_rx: dict[int, list[float]] = {}
         self._speed_wait: dict[int, asyncio.Future[tuple[int, float]]] = {}
+        self._speed_rx_wait: dict[int, asyncio.Future[tuple[int, float]]] = {}
         self._echo_wait: dict[int, asyncio.Future[float]] = {}
 
     # public API ---------------------------------------------------------------------------
@@ -563,7 +571,8 @@ class Session(LinkHooks):
     async def speed_test(
         self, path: Path, nbytes: int | None = None, pings: int = 5, timeout: float = 15.0
     ) -> SpeedResult:
-        """Measure ``path``: median round trip of ``pings`` echoes, then goodput of ``nbytes``.
+        """Measure ``path``: median round trip of ``pings`` echoes, then goodput of ``nbytes``
+        sent by this side (one direction; see :meth:`speed_pull` for the other).
 
         The peer's link answers on its own; it does not need to call anything.
         """
@@ -580,14 +589,28 @@ class Session(LinkHooks):
                 res.error = "no echo answer"
                 return res
             res.latency_ms = statistics.median(rtts) * 1000
+            got, span = await self.speed_push(path, n, timeout=timeout)
+            res.bytes = got
+            res.throughput_mbps = res.up_mbps = got * 8 / max(span, 1e-4) / 1e6
+        except (asyncio.TimeoutError, OSError, LinkClosed) as e:
+            res.error = str(e) or type(e).__name__
+        return res
+
+    async def speed_push(
+        self, path: Path, nbytes: int, tid: int | None = None, timeout: float = 15.0
+    ) -> tuple[int, float]:
+        """Send ``nbytes`` of test data on ``path``. Returns the bytes the peer received and
+        the seconds between its first and last test frame (its receive span)."""
+        if tid is None:
             tid = int.from_bytes(os.urandom(4), "big")
-            fut: asyncio.Future[tuple[int, float]] = self._loop.create_future()
-            self._speed_wait[tid] = fut
+        fut: asyncio.Future[tuple[int, float]] = self._loop.create_future()
+        self._speed_wait[tid] = fut
+        try:
             chunk = os.urandom(32 * 1024)
             head = struct.pack("!BIB", S_SPEED, tid, 0)
             sent = 0
             end = self._loop.time() + timeout
-            while sent < n:
+            while sent < nbytes:
                 if path.dead or self.closed:
                     raise OSError("the path died during the test")
                 if not path.writable():
@@ -600,16 +623,28 @@ class Session(LinkHooks):
                 if sent % (512 * 1024) == 0:
                     await asyncio.sleep(0)
             path.send_frame(struct.pack("!BIB", S_SPEED, tid, 1))
-            got, span = await asyncio.wait_for(fut, max(1.0, end - self._loop.time()))
-            res.bytes = got
-            res.throughput_mbps = got * 8 / max(span, 1e-4) / 1e6
-        except (asyncio.TimeoutError, OSError, LinkClosed) as e:
-            res.error = str(e) or type(e).__name__
+            return await asyncio.wait_for(fut, max(1.0, end - self._loop.time()))
         finally:
-            for d in (self._speed_wait,):
-                for k in [k for k, v in d.items() if v.done()]:
-                    d.pop(k, None)
-        return res
+            self._speed_wait.pop(tid, None)
+
+    async def speed_pull(self, ask: Callable[[int], Awaitable[None]], timeout: float = 15.0) -> tuple[int, float]:
+        """Measure the peer's sending direction: ``ask(tid)`` must make the peer call
+        :meth:`speed_push` with that ``tid``. Returns the bytes this side received and its
+        receive span in seconds."""
+        tid = int.from_bytes(os.urandom(4), "big")
+        fut: asyncio.Future[tuple[int, float]] = self._loop.create_future()
+        self._speed_rx_wait[tid] = fut
+        try:
+            await ask(tid)
+            return await asyncio.wait_for(fut, timeout)
+        finally:
+            self._speed_rx_wait.pop(tid, None)
+            self._speed_rx.pop(tid, None)
+
+    def _speed_pull_failed(self, tid: int, why: str) -> None:
+        fut = self._speed_rx_wait.get(tid)
+        if fut is not None and not fut.done():
+            fut.set_exception(OSError(why))
 
     # paths --------------------------------------------------------------------------------
 
@@ -839,6 +874,9 @@ class Session(LinkHooks):
         if fin:
             self._speed_rx.pop(tid, None)
             path.send_frame(struct.pack("!BIQQ", S_SPEED_R, tid, int(st[0]), int((now - st[1]) * 1e6)))
+            fut = self._speed_rx_wait.get(tid)
+            if fut is not None and not fut.done():
+                fut.set_result((int(st[0]), now - st[1]))
             return
         st[0] += len(frame) - 6
         st[2] = now

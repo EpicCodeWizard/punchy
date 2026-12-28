@@ -112,6 +112,7 @@ class MethodSpeed:
     method: str
     latency_ms: float | None
     throughput_mbps: float | None
+    """Goodput in Mbit/s: the slower of ``up_mbps`` and ``down_mbps`` when both were measured."""
     transport: str
     """``udp`` or ``tcp`` (or ``quic``, ``webrtc``, ``signaling``): what the path runs on."""
     reliable: str
@@ -122,6 +123,10 @@ class MethodSpeed:
     third_party: str = ""
     """Set when the traffic may cross someone else's server (Teredo, overlay, relay, TURN)."""
     error: str = ""
+    up_mbps: float | None = None
+    """Goodput from this side to the peer (None when not measured)."""
+    down_mbps: float | None = None
+    """Goodput from the peer to this side (None when not measured, as with an older peer)."""
 
     def __str__(self) -> str:
         if self.throughput_mbps is None:
@@ -353,18 +358,44 @@ class Link:
     # testing and ranking ---------------------------------------------------------------------
 
     async def test_methods(
-        self, methods: Iterable[str] | None = None, *, nbytes: int | None = None, wait: float = 1.0
+        self,
+        methods: Iterable[str] | None = None,
+        *,
+        nbytes: int | None = None,
+        wait: float = 1.0,
+        timeout: float | None = None,
     ) -> list[MethodSpeed]:
         """Speed test every working method (or only ``methods``): latency plus throughput.
 
         Methods asked for that have not been tried yet are tried first (up to ``wait``
         seconds for them to connect). The link then moves to the fastest. Returns the rows
         fastest first, failures last.
+
+        Either side may call this, even both at once; both end up with the same ranking,
+        :meth:`top` and active path. Only the controlling side measures: a call on the other
+        side asks it to run the test (with ``methods`` and ``nbytes``) and waits for the
+        result, up to ``timeout`` seconds (default: a bound that grows with the number of
+        methods), then raises :class:`PunchyError`. A call while a test is already running
+        (from either side, or the automatic one after connecting) waits for that test's
+        result instead of starting another.
+
+        Each method is measured in both directions, one direction at a time: ``nbytes``
+        (default ``config.speed_bytes``) each way, ``config.speed_parallel`` methods at once.
+        Latency is the median round trip of 5 echoes. Methods are ranked by their slower
+        direction: ``throughput_mbps`` is the smaller of ``up_mbps`` and ``down_mbps``.
+
+        With a peer running an older punchy, which does not answer the feature query within
+        a few seconds, this falls back to the old behaviour: the calling side measures only
+        its own sending direction and tells the peer the ranking.
         """
         agent = self.agent
         s = self.session
         want = list(methods) if methods is not None else None
-        if want is not None:
+        controlling = agent.keys is not None and agent.keys.controlling
+        running = agent._round if controlling else agent._request
+        if running is not None and not running.done():
+            pass  # join the round in progress below without delaying it
+        elif want is not None:
             fresh = [m for m in want if agent.results.get(m) and agent.results[m].status not in ("ok",)]
             if fresh:
                 agent.restart_attempts(fresh)
@@ -373,18 +404,37 @@ class Link:
                     agent.results[m].status == "pending" for m in fresh
                 ):
                     await asyncio.sleep(0.05)
-        elif agent.stopping is False:
-            await asyncio.sleep(min(wait, 0.5))
-        if nbytes is not None:
-            agent.cfg.speed_bytes = nbytes
-        paths = agent.best_paths(want)
-        results = await agent.speed_test_all(paths)
-        ranked = await agent.select_fastest(results)
-        rows = [self._row(p, r) for p, r in ranked]
+        got = None if controlling else await agent.request_round(want, nbytes, timeout)
+        if got is not None:
+            rows = [self._row_for(m, r) for m, r in got]
+        else:
+            # a short settle for late paths, inside the round so a request arriving meanwhile joins it
+            settle = min(wait, 0.5) if want is None and agent.stopping is False else 0.0
+            ranked = await agent.test_round(want, nbytes, settle=settle)
+            rows = [self._row(p, r) for p, r in ranked]
         if self._log.isEnabledFor(logging.DEBUG):
             self._log.debug("top 5: %s", "; ".join(str(r) for r in self.top(5)))
         self._emit(LinkEvent("retest", None, s.path, f"{len(rows)} methods measured"))
         return rows
+
+    def _row_for(self, method: str, r: SpeedResult) -> MethodSpeed:
+        p = self.agent.match_path(method)
+        if p is not None:
+            return self._row(p, r)
+        info = method_info(method)
+        transport = info.transport if info else ""
+        return MethodSpeed(
+            method=method,
+            latency_ms=r.latency_ms,
+            throughput_mbps=r.throughput_mbps,
+            transport="udp" if transport in ("quic", "webrtc") else transport,
+            reliable={"udp": "arq", "quic": "quic", "webrtc": "sctp"}.get(transport, "tcp"),
+            datagrams="native" if transport in ("udp", "quic", "webrtc") else "emulated",
+            third_party=THIRD_PARTY.get(method, ""),
+            error=r.error,
+            up_mbps=r.up_mbps,
+            down_mbps=r.down_mbps,
+        )
 
     def _row(self, p: Path, r: SpeedResult | None) -> MethodSpeed:
         transport, reliable, dgram = _kinds(p)
@@ -397,6 +447,8 @@ class Link:
             datagrams=dgram,
             third_party=THIRD_PARTY.get(p.method, ""),
             error=r.error if r else "",
+            up_mbps=r.up_mbps if r else None,
+            down_mbps=r.down_mbps if r else None,
         )
 
     def top(self, n: int = 5) -> list[MethodSpeed]:
@@ -412,18 +464,19 @@ class Link:
         rest = [r for r in rows if r.throughput_mbps is None]
         best = max((r.throughput_mbps or 0 for r in measured), default=0)
 
-        def key(r: MethodSpeed) -> tuple[float, float]:
+        def key(r: MethodSpeed) -> tuple[float, float, str]:
             tp = r.throughput_mbps or 0
             band = 0.0 if tp >= best * (1 - self.config.switch_margin) else -tp
-            return (band, r.latency_ms if r.latency_ms is not None else 1e9)
+            return (band, r.latency_ms if r.latency_ms is not None else 1e9, r.method)
 
-        measured.sort(key=lambda r: -(r.throughput_mbps or 0))
+        # the method name breaks exact ties, so both sides list equal numbers in one order
+        measured.sort(key=lambda r: (-(r.throughput_mbps or 0), r.method))
         if measured:
             near = [r for r in measured if (r.throughput_mbps or 0) >= best * (1 - self.config.switch_margin)]
             far = [r for r in measured if r not in near]
             near.sort(key=key)
             measured = near + far
-        rest.sort(key=lambda r: r.latency_ms if r.latency_ms is not None else 1e9)
+        rest.sort(key=lambda r: (r.latency_ms if r.latency_ms is not None else 1e9, r.method))
         return (measured + rest)[:n]
 
     @property
@@ -519,7 +572,9 @@ class Link:
                 except asyncio.TimeoutError:
                     pass
                 try:
-                    await agent.select_fastest()
+                    # skipped when test_methods already ran a round (or joins the one running)
+                    if agent._round is None or not agent._round.done():
+                        await agent.test_round()
                 except (PunchyError, OSError):
                     pass
             linger = asyncio.get_running_loop().create_task(agent.linger())
@@ -536,7 +591,7 @@ class Link:
                         agent.restart_attempts(failed)
                         await asyncio.sleep(min(3.0, cfg.timeout))
                     try:
-                        await agent.select_fastest()
+                        await agent.test_round()
                     except (PunchyError, OSError):
                         pass
                     self._emit(LinkEvent("retest", None, s.path))
