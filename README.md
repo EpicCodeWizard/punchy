@@ -1,6 +1,7 @@
 # punchy
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/EpicCodeWizard/punchy/badge)](https://scorecard.dev/viewer/?uri=github.com/EpicCodeWizard/punchy)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18912/badge)](https://www.bestpractices.dev/projects/18912)
 
 punchy is a Python library that connects two programs directly (peer to peer) and gives them an encrypted link for messages, streams and datagrams.
 
