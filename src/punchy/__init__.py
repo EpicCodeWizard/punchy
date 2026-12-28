@@ -30,7 +30,7 @@ from .errors import AuthError, ConnectError, LinkClosed, PunchyError, SignalingE
 from .link import Link, LinkEvent, MethodSpeed, Offer, parse_offer
 from .methods import CATALOGUE, EXCLUDED, METHOD_NAMES, METHODS, THIRD_PARTY, MethodInfo, MethodResult
 from .server import RelayServer, RendezvousServer
-from .session import LinkStats, PathInfo, Session, SpeedResult, Stream, rank_paths
+from .session import LinkStats, PathInfo, Session, SpeedProgress, SpeedResult, Stream, rank_paths
 from .signaling import (
     CallbackSignaling,
     LanSignaling,
@@ -86,6 +86,7 @@ __all__ = [
     "Session",
     "Signaling",
     "SignalingError",
+    "SpeedProgress",
     "SpeedResult",
     "Stream",
     "StreamReset",

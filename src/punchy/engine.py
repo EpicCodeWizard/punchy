@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import hmac
 import logging
@@ -36,17 +37,22 @@ from .errors import AuthError, ConnectError, LinkClosed, PunchyError, SignalingE
 from .methods import METHOD_NAMES, METHODS, MethodResult, method_info
 from .paths import LinkHooks, Path, SendState, TcpPath, UdpMux, UdpPath, fmt_addr
 from .portmap import Mapping, default_gateway6, map_ports
-from .session import Session, SpeedResult, rank_paths
+from .session import Session, SpeedProgress, SpeedResult, rank_paths
 from .signaling.base import Message, Signaling
 from .tlsutil import Cert, client_context, pin_ok
 from .transport import ByteTransport, attach_pipe
 from .udp import UdpEndpoint
 
 PROTOCOL_VERSION = 1
-FEATURES = ("rtest", "treq")
+FEATURES = ("rtest", "treq", "prog")
 """Optional control messages this side understands (told to the peer when it asks):
 ``rtest``, sending test data on request (``spd_send``) so the peer can measure the
-direction towards itself; ``treq``, running a speed test on the peer's request (``test_req``)."""
+direction towards itself; ``treq``, running a speed test on the peer's request (``test_req``);
+``prog``, forwarding speed test progress (``prog``) to a peer that asked for it."""
+PROGRESS_INTERVAL = 0.05
+"""Seconds between two ``progress`` events of one method for local listeners."""
+PROGRESS_FORWARD_INTERVAL = 0.2
+"""Seconds between two ``progress`` events of one method sent to the peer over signaling."""
 FEATURE_TIMEOUT = 3.0
 """Seconds to wait for the peer's feature list. No answer: an older punchy, which gets the
 one-direction speed test."""
@@ -287,6 +293,11 @@ class Agent:
         self._round: asyncio.Task[list[tuple[Path, SpeedResult]]] | None = None
         self._request: asyncio.Task[list[tuple[str, SpeedResult]] | None] | None = None
         self._req_waits: dict[str, asyncio.Future[Message]] = {}
+        self._progress_listeners: list[Callable[[SpeedProgress], Any]] = []
+        self._progress_state: dict[str, list[SpeedProgress]] = {}
+        self._progress_last: dict[str, float] = {}
+        self._progress_fwd_last: dict[str, float] = {}
+        self._peer_watching = 0
         self._test_tasks: set[asyncio.Task[Any]] = set()
 
     # results ------------------------------------------------------------------------------
@@ -815,6 +826,8 @@ class Agent:
                 self.link._speed_pull_failed(int(msg["tid"]), str(msg.get("e") or "failed on the peer"))
         elif t == "test_req":
             self._bg(self._on_test_req(msg))
+        elif t == "prog":
+            self._on_peer_progress(msg)
         elif t == "test_done":
             fut = self._req_waits.get(str(msg.get("id")))
             if fut is not None and not fut.done():
@@ -1119,6 +1132,99 @@ class Agent:
             cands = [p for p in live if p.kind == kind]
         return min(cands, key=link._rtt) if cands else None
 
+    # speed test progress ------------------------------------------------------------------------
+
+    def add_progress_listener(self, fn: Callable[[SpeedProgress], Any]) -> None:
+        """Call ``fn(event)`` with every :class:`~punchy.session.SpeedProgress` of the speed
+        tests this side runs or (from a peer that forwards them) watches. Added while a test
+        is running, ``fn`` first gets each method's events so far (its ``start`` and its
+        latest event)."""
+        self._progress_listeners.append(fn)
+        if self._test_running():
+            for ev in self._progress_replay():
+                self._call_progress(fn, ev)
+
+    def remove_progress_listener(self, fn: Callable[[SpeedProgress], Any]) -> None:
+        with contextlib.suppress(ValueError):
+            self._progress_listeners.remove(fn)
+
+    def _test_running(self) -> bool:
+        return any(t is not None and not t.done() for t in (self._round, self._request))
+
+    def _progress_reset(self) -> None:
+        self._progress_state.clear()
+        self._progress_last.clear()
+        self._progress_fwd_last.clear()
+
+    def _progress_replay(self) -> list[SpeedProgress]:
+        out: list[SpeedProgress] = []
+        for evs in self._progress_state.values():
+            out.extend(evs)
+        return out
+
+    def _call_progress(self, fn: Callable[[SpeedProgress], Any], ev: SpeedProgress) -> None:
+        try:
+            fn(ev)
+        except Exception:
+            self.log.exception("speed test progress callback failed")
+
+    def _progress_due(self, method: str) -> bool:
+        return self.loop.time() - self._progress_last.get(method, 0.0) >= PROGRESS_INTERVAL
+
+    def _progress(self, ev: SpeedProgress, extra: Callable[[SpeedProgress], Any] | None = None) -> None:
+        """Record ``ev``, throttle ``progress`` events, then hand it to the listeners (and to
+        the peer while it watches)."""
+        m = ev.method
+        if ev.kind == "progress" and 0 < ev.bytes_done < ev.bytes_total:
+            if not self._progress_due(m):
+                return
+            self._progress_last[m] = self.loop.time()
+        if ev.kind == "start":
+            self._progress_state[m] = [ev]
+        else:
+            evs = self._progress_state.setdefault(m, [])
+            self._progress_state[m] = [*evs[:1], ev] if evs and evs[0].kind == "start" else [ev]
+        if extra is not None:
+            self._call_progress(extra, ev)
+        for fn in list(self._progress_listeners):
+            self._call_progress(fn, ev)
+        if self._peer_watching > 0 and not ev.remote:
+            self._forward_progress(ev)
+
+    def _forward_progress(self, ev: SpeedProgress) -> None:
+        if ev.kind == "progress" and 0 < ev.bytes_done < ev.bytes_total:
+            now = self.loop.time()
+            if now - self._progress_fwd_last.get(ev.method, 0.0) < PROGRESS_FORWARD_INTERVAL:
+                return
+            self._progress_fwd_last[ev.method] = now
+        msg: Message = {"t": "prog", "m": ev.method, "k": ev.kind, "d": ev.direction}
+        msg.update(b=ev.bytes_done, n=ev.bytes_total, l=ev.latency_ms, u=ev.up_mbps, w=ev.down_mbps)
+        msg.update(tp=ev.throughput_mbps, e=ev.error)
+        self._bg(self.signal(msg))
+
+    def _on_peer_progress(self, msg: Message) -> None:
+        # the peer's up is this side's down
+        try:
+            kind = str(msg["k"])
+            if kind not in ("start", "progress", "done"):
+                return
+            ev = SpeedProgress(
+                str(msg["m"]),
+                kind,
+                {"up": "down", "down": "up"}.get(str(msg.get("d")), "down"),
+                max(0, int(msg.get("b") or 0)),
+                max(0, int(msg.get("n") or 0)),
+                _num(msg.get("l")),
+                _num(msg.get("w")),
+                _num(msg.get("u")),
+                _num(msg.get("tp")),
+                str(msg.get("e") or ""),
+                remote=True,
+            )
+        except (KeyError, TypeError, ValueError):
+            return
+        self._progress(ev)
+
     def _bg(self, coro: Coroutine[Any, Any, Any]) -> None:
         # kept apart from self.tasks: those are cancelled when the attempt phase ends
         t = self.loop.create_task(coro)
@@ -1142,7 +1248,10 @@ class Agent:
         return feature in (self.peer_features or ())
 
     async def speed_test_all(
-        self, paths: list[Path] | None = None, nbytes: int | None = None
+        self,
+        paths: list[Path] | None = None,
+        nbytes: int | None = None,
+        on_progress: Callable[[SpeedProgress], Any] | None = None,
     ) -> list[tuple[Path, SpeedResult]]:
         """Speed test every method's best path, ``config.speed_parallel`` methods at a time.
 
@@ -1150,6 +1259,10 @@ class Agent:
         once): this side sends ``nbytes`` (default ``config.speed_bytes``), then the peer
         sends as much back. ``throughput_mbps`` is the slower of the two. A peer that does not
         understand the request (an older punchy) gets the old one-direction test.
+
+        Each method's :class:`~punchy.session.SpeedProgress` events (``start``, throttled
+        ``progress``, ``done``) go to ``on_progress`` and to the listeners added with
+        :meth:`add_progress_listener`.
         """
         link = self.link
         if link is None:
@@ -1159,17 +1272,46 @@ class Agent:
         sem = asyncio.Semaphore(max(1, self.cfg.speed_parallel))
         both = bool(ps) and await self.peer_supports("rtest")
 
+        def emit(ev: SpeedProgress) -> None:
+            self._progress(ev, on_progress)
+
         async def one(p: Path) -> tuple[Path, SpeedResult]:
             async with sem:
-                r = await link.speed_test(p, n)
+                m = p.method
+                emit(SpeedProgress(m, "start", "up", 0, n))
+                r = await link.speed_test(p, n, progress=emit)
                 if both and r.ok:
-                    down, err = await self._reverse_test(p, n)
+                    lat, up = r.latency_ms, r.up_mbps
+                    emit(SpeedProgress(m, "progress", "up", n, n, latency_ms=lat, up_mbps=up))
+
+                    def got(b: int) -> None:
+                        # called per received frame: skip building events that would be throttled
+                        if 0 < b < n and not self._progress_due(m):
+                            return
+                        emit(SpeedProgress(m, "progress", "down", b, n, latency_ms=lat, up_mbps=up))
+
+                    got(0)
+                    down, err = await self._reverse_test(p, n, progress=got)
                     r.down_mbps = down
                     if down is None:
                         r.throughput_mbps = None
                         r.error = f"peer to this side: {err}"
                     else:
                         r.throughput_mbps = min(r.up_mbps or 0.0, down)
+                emit(
+                    SpeedProgress(
+                        m,
+                        "done",
+                        "down" if r.down_mbps is not None else "up",
+                        n if r.ok else 0,
+                        n,
+                        r.latency_ms,
+                        r.up_mbps,
+                        r.down_mbps,
+                        r.throughput_mbps,
+                        r.error,
+                    )
+                )
             self.speed[p.method] = r
             if self.log.isEnabledFor(logging.DEBUG):
                 self.log.debug(
@@ -1189,7 +1331,9 @@ class Agent:
 
         return list(await asyncio.gather(*(one(p) for p in ps)))
 
-    async def _reverse_test(self, p: Path, nbytes: int, timeout: float = 15.0) -> tuple[float | None, str]:
+    async def _reverse_test(
+        self, p: Path, nbytes: int, timeout: float = 15.0, progress: Callable[[int], None] | None = None
+    ) -> tuple[float | None, str]:
         """Have the peer send ``nbytes`` on ``p``'s method and measure what arrives here."""
         link = self.link
         if link is None:
@@ -1199,7 +1343,7 @@ class Agent:
             await self.signal({"t": "spd_send", "tid": tid, "m": p.method, "n": nbytes})
 
         try:
-            got, span = await link.speed_pull(ask, timeout)
+            got, span = await link.speed_pull(ask, timeout, progress)
         except (asyncio.TimeoutError, OSError, LinkClosed) as e:
             return None, str(e) or type(e).__name__
         return got * 8 / max(span, 1e-4) / 1e6, ""
@@ -1235,6 +1379,7 @@ class Agent:
     async def _run_round(
         self, methods: list[str] | None, nbytes: int | None, settle: float = 0.0
     ) -> list[tuple[Path, SpeedResult]]:
+        self._progress_reset()
         if settle > 0:
             await asyncio.sleep(settle)
         res = await self.speed_test_all(self.best_paths(methods), nbytes)
@@ -1242,6 +1387,7 @@ class Agent:
 
     async def _on_test_req(self, msg: Message) -> None:
         rid = str(msg.get("id"))
+        watch = bool(msg.get("prog"))
         try:
             if self.keys is None or not self.keys.controlling:
                 raise PunchyError("the peer is not the controlling side")
@@ -1251,7 +1397,18 @@ class Agent:
             nbytes = max(1, min(int(nb), 1 << 30)) if nb is not None else None
             self.log.debug("speed test requested by the peer")
             settle = 0.5 if methods is None and not self.stopping else 0.0
-            ranked = await self.test_round(methods, nbytes, settle)
+            if watch:
+                self._peer_watching += 1
+            try:
+                joining = self._round is not None and not self._round.done()
+                task = self.test_round(methods, nbytes, settle)
+                if watch and joining:
+                    for ev in self._progress_replay():
+                        self._forward_progress(ev)
+                ranked = await task
+            finally:
+                if watch:
+                    self._peer_watching -= 1
         except Exception as e:
             await self.signal({"t": "test_done", "id": rid, "err": str(e) or type(e).__name__})
             return
@@ -1286,8 +1443,12 @@ class Agent:
         rid = os.urandom(8).hex()
         fut: asyncio.Future[Message] = self.loop.create_future()
         self._req_waits[rid] = fut
+        self._progress_reset()
         try:
-            await self.signal({"t": "test_req", "id": rid, "methods": methods, "nbytes": nbytes})
+            req: Message = {"t": "test_req", "id": rid, "methods": methods, "nbytes": nbytes}
+            if self._progress_listeners and await self.peer_supports("prog"):
+                req["prog"] = True  # an older controlling side ignores it
+            await self.signal(req)
             try:
                 msg = await asyncio.wait_for(fut, timeout)
             except asyncio.TimeoutError:

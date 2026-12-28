@@ -104,6 +104,39 @@ class SpeedResult:
         return f"{self.method:<14} {self.throughput_mbps:9.1f} Mbit/s  latency {lat}"
 
 
+@dataclass(frozen=True)
+class SpeedProgress:
+    """One step of a method's speed test, for ``on_progress`` callbacks
+    (:meth:`punchy.Link.test_methods`).
+
+    Each tested method yields ``start``, then ``progress`` events (throttled), then exactly
+    one ``done``. ``direction`` is ``up`` (this side sending) or ``down`` (the peer sending),
+    always seen from the side that receives the event; ``bytes_done`` and ``bytes_total``
+    count that direction. ``latency_ms`` is set once the echoes are in, ``up_mbps`` once the
+    up direction is measured, and so on. On ``done``, ``throughput_mbps`` is what the method
+    is ranked by and ``error`` says why it failed (when it did). ``remote`` is True when the
+    peer measured and forwarded the event (on the side that does not control the test).
+    """
+
+    method: str
+    kind: str
+    """``start``, ``progress`` or ``done``."""
+    direction: str = "up"
+    bytes_done: int = 0
+    bytes_total: int = 0
+    latency_ms: float | None = None
+    up_mbps: float | None = None
+    down_mbps: float | None = None
+    throughput_mbps: float | None = None
+    error: str = ""
+    remote: bool = False
+
+    @property
+    def ok(self) -> bool:
+        """True for a ``done`` event of a method that measured."""
+        return self.kind == "done" and self.throughput_mbps is not None
+
+
 def rank_paths(results: list[tuple[Path, SpeedResult]], margin: float = 0.10) -> list[tuple[Path, SpeedResult]]:
     """Order measured paths fastest first.
 
@@ -356,6 +389,7 @@ class Session(LinkHooks):
         self._speed_rx: dict[int, list[float]] = {}
         self._speed_wait: dict[int, asyncio.Future[tuple[int, float]]] = {}
         self._speed_rx_wait: dict[int, asyncio.Future[tuple[int, float]]] = {}
+        self._speed_rx_cb: dict[int, Callable[[int], None]] = {}
         self._echo_wait: dict[int, asyncio.Future[float]] = {}
 
     # public API ---------------------------------------------------------------------------
@@ -569,12 +603,19 @@ class Session(LinkHooks):
             self._echo_wait.pop(tid, None)
 
     async def speed_test(
-        self, path: Path, nbytes: int | None = None, pings: int = 5, timeout: float = 15.0
+        self,
+        path: Path,
+        nbytes: int | None = None,
+        pings: int = 5,
+        timeout: float = 15.0,
+        progress: Callable[[SpeedProgress], None] | None = None,
     ) -> SpeedResult:
         """Measure ``path``: median round trip of ``pings`` echoes, then goodput of ``nbytes``
         sent by this side (one direction; see :meth:`speed_pull` for the other).
 
-        The peer's link answers on its own; it does not need to call anything.
+        The peer's link answers on its own; it does not need to call anything. ``progress``
+        gets a ``progress`` :class:`SpeedProgress` once the echoes are in and then for every
+        chunk sent (unthrottled: throttle in the callback).
         """
         n = nbytes if nbytes is not None else self._cfg.speed_bytes
         res = SpeedResult(path.method, None, None)
@@ -589,7 +630,16 @@ class Session(LinkHooks):
                 res.error = "no echo answer"
                 return res
             res.latency_ms = statistics.median(rtts) * 1000
-            got, span = await self.speed_push(path, n, timeout=timeout)
+            on_sent: Callable[[int], None] | None = None
+            if progress is not None:
+                lat = res.latency_ms
+                prog = progress
+
+                def on_sent(sent: int) -> None:
+                    prog(SpeedProgress(path.method, "progress", "up", sent, n, latency_ms=lat))
+
+                on_sent(0)
+            got, span = await self.speed_push(path, n, timeout=timeout, progress=on_sent)
             res.bytes = got
             res.throughput_mbps = res.up_mbps = got * 8 / max(span, 1e-4) / 1e6
         except (asyncio.TimeoutError, OSError, LinkClosed) as e:
@@ -597,10 +647,16 @@ class Session(LinkHooks):
         return res
 
     async def speed_push(
-        self, path: Path, nbytes: int, tid: int | None = None, timeout: float = 15.0
+        self,
+        path: Path,
+        nbytes: int,
+        tid: int | None = None,
+        timeout: float = 15.0,
+        progress: Callable[[int], None] | None = None,
     ) -> tuple[int, float]:
         """Send ``nbytes`` of test data on ``path``. Returns the bytes the peer received and
-        the seconds between its first and last test frame (its receive span)."""
+        the seconds between its first and last test frame (its receive span). ``progress``
+        gets the bytes sent so far after each chunk."""
         if tid is None:
             tid = int.from_bytes(os.urandom(4), "big")
         fut: asyncio.Future[tuple[int, float]] = self._loop.create_future()
@@ -620,6 +676,8 @@ class Session(LinkHooks):
                     continue
                 path.send_frame(head + chunk)
                 sent += len(chunk)
+                if progress is not None:
+                    progress(min(sent, nbytes))
                 if sent % (512 * 1024) == 0:
                     await asyncio.sleep(0)
             path.send_frame(struct.pack("!BIB", S_SPEED, tid, 1))
@@ -627,19 +685,27 @@ class Session(LinkHooks):
         finally:
             self._speed_wait.pop(tid, None)
 
-    async def speed_pull(self, ask: Callable[[int], Awaitable[None]], timeout: float = 15.0) -> tuple[int, float]:
+    async def speed_pull(
+        self,
+        ask: Callable[[int], Awaitable[None]],
+        timeout: float = 15.0,
+        progress: Callable[[int], None] | None = None,
+    ) -> tuple[int, float]:
         """Measure the peer's sending direction: ``ask(tid)`` must make the peer call
         :meth:`speed_push` with that ``tid``. Returns the bytes this side received and its
-        receive span in seconds."""
+        receive span in seconds. ``progress`` gets the bytes received so far, per frame."""
         tid = int.from_bytes(os.urandom(4), "big")
         fut: asyncio.Future[tuple[int, float]] = self._loop.create_future()
         self._speed_rx_wait[tid] = fut
+        if progress is not None:
+            self._speed_rx_cb[tid] = progress
         try:
             await ask(tid)
             return await asyncio.wait_for(fut, timeout)
         finally:
             self._speed_rx_wait.pop(tid, None)
             self._speed_rx.pop(tid, None)
+            self._speed_rx_cb.pop(tid, None)
 
     def _speed_pull_failed(self, tid: int, why: str) -> None:
         fut = self._speed_rx_wait.get(tid)
@@ -880,6 +946,9 @@ class Session(LinkHooks):
             return
         st[0] += len(frame) - 6
         st[2] = now
+        cb = self._speed_rx_cb.get(tid)
+        if cb is not None:
+            cb(int(st[0]))
 
     def _ack_due(self) -> None:
         self._ack_handle = None

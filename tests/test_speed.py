@@ -129,8 +129,8 @@ async def test_ranked_by_the_slower_direction() -> None:
     ctrl, other = roles(a, b)
     orig = ctrl.agent._reverse_test
 
-    async def slow_back(p: Any, nbytes: int, timeout: float = 15.0) -> tuple[float | None, str]:
-        down, err = await orig(p, nbytes, timeout)
+    async def slow_back(p: Any, nbytes: int, timeout: float = 15.0, **kw: Any) -> tuple[float | None, str]:
+        down, err = await orig(p, nbytes, timeout, **kw)
         return (0.001, "") if p.method == "tcp-host" else (down, err)
 
     ctrl.agent._reverse_test = slow_back  # type: ignore[method-assign]

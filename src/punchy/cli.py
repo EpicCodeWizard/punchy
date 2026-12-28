@@ -9,7 +9,7 @@ import json
 import logging
 import socket
 import sys
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TextIO
 
 from . import __version__, netinfo, portmap, stun
 from .config import DEFAULT_STUN
@@ -17,7 +17,8 @@ from .errors import PunchyError
 from .methods import METHODS
 
 if TYPE_CHECKING:
-    from .link import Link
+    from .link import Link, MethodSpeed
+    from .session import SpeedProgress
 
 
 def _p(*a: Any) -> None:
@@ -127,11 +128,153 @@ def methods(args: argparse.Namespace) -> int:
     return 0
 
 
-async def speed_report(link: Link) -> list[str]:
-    """Run the shared speed test (both peers get the same result) and return the lines
-    ``punchy chat`` prints: the top 5 methods, then the one the link picked."""
+def _ms(v: float | None) -> str:
+    return f"{v:.2f} ms" if v is not None else "?"
+
+
+def _mbit(v: float | None) -> str:
+    return f"{v:.1f} Mbit/s" if v is not None else "?"
+
+
+def _result_text(lat: float | None, up: float | None, down: float | None) -> str:
+    text = f"{_ms(lat):>10}  up {_mbit(up):>13}"
+    return text + (f"  down {_mbit(down):>13}" if down is not None else "")
+
+
+def _compact(lat: float | None, up: float | None, down: float | None) -> str:
+    # fits one 80-column line next to the name and the bar
+    num = "{:.1f}".format
+    text = f"{_ms(lat)}  up {num(up) if up is not None else '?'}"
+    return text + (f"  down {num(down)}" if down is not None else "") + " Mbit/s"
+
+
+class _Row:
+    __slots__ = ("current", "finished", "remote", "task", "total")
+
+    def __init__(self, task: Any, total: int, remote: bool = False) -> None:
+        self.task = task
+        self.total = total
+        self.remote = remote
+        self.current = ""
+        self.finished: set[str] = set()
+
+
+class SpeedDisplay:
+    """Shows each method's speed test while it runs: a line per method, added as its test
+    starts. On a terminal each line has a bar and live numbers, and the lines above are
+    redrawn in place (rich moves the cursor back up); finished lines stay as plain output.
+    Anywhere else (a pipe, a file, tests) it prints one line when a test starts and one
+    when it ends, with no cursor codes. Pass it as ``on_progress`` to
+    :meth:`punchy.Link.test_methods`, inside ``with display:``."""
+
+    def __init__(self, stream: TextIO | None = None, live: bool | None = None) -> None:
+        self.stream = stream if stream is not None else sys.stdout
+        isatty = getattr(self.stream, "isatty", None)
+        self.live = live if live is not None else bool(isatty and isatty())
+        self.rows: dict[str, _Row] = {}
+        self._progress: Any = None
+
+    def _line(self, text: str) -> None:
+        print(text, file=self.stream, flush=True)
+
+    def __enter__(self) -> SpeedDisplay:
+        self._line("speed testing every working method...")
+        if self.live:
+            # rich is only needed here, so `import punchy` and the other commands never load it
+            from rich.console import Console
+            from rich.progress import BarColumn, Progress, TextColumn
+
+            self._progress = Progress(
+                TextColumn("  {task.fields[method]:<14}"),
+                BarColumn(bar_width=20),
+                TextColumn("{task.fields[info]}"),
+                console=Console(file=self.stream, force_terminal=True),
+                refresh_per_second=12,
+            )
+            self._progress.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self._progress is not None:
+            self._progress.stop()
+            self._progress = None
+
+    def __call__(self, ev: SpeedProgress) -> None:
+        row = self.rows.get(ev.method)
+        if row is None:
+            self._start(ev)
+            row = self.rows[ev.method]
+        if row.current == "done":
+            return
+        if ev.kind == "progress":
+            if row.current and ev.direction != row.current:
+                row.finished.add(row.current)
+            row.current = ev.direction
+            mib = f"{ev.bytes_done / 1048576:.1f}/{ev.bytes_total / 1048576:.1f} MiB"
+            info = (
+                f"{ev.direction:<4} {mib:>13}  {_ms(ev.latency_ms):>10}{'  [dim]by peer[/dim]' if row.remote else ''}"
+            )
+            self._update(row, len(row.finished) * row.total + ev.bytes_done, info)
+        elif ev.kind == "done":
+            self._done(ev.method, ev.latency_ms, ev.up_mbps, ev.down_mbps, ev.throughput_mbps, ev.error)
+
+    def _start(self, ev: SpeedProgress) -> None:
+        total = max(1, ev.bytes_total)
+        peer = " (measured by the peer)" if ev.remote else ""
+        task = None
+        if self._progress is not None:
+            task = self._progress.add_task("", total=2 * total, method=ev.method, info=f"[dim]starting{peer}[/dim]")
+        else:
+            self._line(f"  {ev.method:<14} started{peer}")
+        self.rows[ev.method] = _Row(task, total, ev.remote)
+
+    def _update(self, row: _Row, completed: int, info: str) -> None:
+        if self._progress is not None:
+            self._progress.update(row.task, completed=completed, info=info)
+
+    def _done(
+        self,
+        method: str,
+        lat: float | None,
+        up: float | None,
+        down: float | None,
+        tp: float | None,
+        error: str,
+    ) -> None:
+        row = self.rows[method]
+        if row.current == "done":
+            return
+        row.current = "done"
+        text = _result_text(lat, up, down) if tp is not None else f"failed: {error or 'not measured'}"
+        if self._progress is not None:
+            from rich.markup import escape
+
+            shown = f"[green]{_compact(lat, up, down)}[/green]" if tp is not None else f"[red]{escape(text)}[/red]"
+            done = 2 * row.total if tp is not None else len(row.finished) * row.total
+            self._progress.update(row.task, completed=done, info=shown)
+        else:
+            self._line(f"  {method:<14} {'done  ' if tp is not None else ''}{text}")
+
+    def finish(self, rows: list[MethodSpeed]) -> None:
+        """Fill in methods whose test was never shown (a peer that forwards no progress)."""
+        for r in rows:
+            if r.method in self.rows and self.rows[r.method].current == "done":
+                continue
+            if r.method not in self.rows:
+                self.rows[r.method] = _Row(None, 1)
+                if self._progress is not None:
+                    self.rows[r.method].task = self._progress.add_task("", total=2, method=r.method, info="")
+            self._done(r.method, r.latency_ms, r.up_mbps, r.down_mbps, r.throughput_mbps, r.error)
+
+
+async def speed_report(link: Link, stream: TextIO | None = None) -> list[str]:
+    """Run the shared speed test (both peers get the same result), showing each method's
+    test live (:class:`SpeedDisplay`), and return the lines ``punchy chat`` prints next:
+    the top 5 methods, then the one the link picked."""
     try:
-        await link.test_methods()
+        with SpeedDisplay(stream) as display:
+            rows = await link.test_methods(on_progress=display)
+            display.finish(rows)
     except PunchyError as e:
         return [f"speed test failed: {e}", f"using {link.path}"]
     lines = ["\ntop 5 methods:", f"  {'#':<3}{'method':<14} {'latency':>10} {'throughput':>14}  transport"]
@@ -160,7 +303,6 @@ async def chat(args: argparse.Namespace) -> int:
     remote = (await loop.run_in_executor(None, sys.stdin.readline)).strip()
     await link.connect(remote)
     _p(f"\nconnected; codes {link.sas} (compare with the peer)")
-    _p("speed testing every working method...")
     for line in await speed_report(link):
         _p(line)
     _p("\nchat started; type /top to test again")

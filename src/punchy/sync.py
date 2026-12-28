@@ -29,7 +29,7 @@ from .config import Config
 from .errors import LinkClosed
 from .link import LinkEvent, MethodSpeed, Offer
 from .methods import MethodResult
-from .session import PathInfo
+from .session import PathInfo, SpeedProgress
 
 T = TypeVar("T")
 
@@ -82,9 +82,15 @@ class Link:
         self._rt.run(self._link.connect(remote_offer, methods=methods))
 
     def test_methods(
-        self, methods: Iterable[str] | None = None, *, nbytes: int | None = None, timeout: float | None = None
+        self,
+        methods: Iterable[str] | None = None,
+        *,
+        nbytes: int | None = None,
+        timeout: float | None = None,
+        on_progress: Callable[[SpeedProgress], Any] | None = None,
     ) -> list[MethodSpeed]:
-        return self._rt.run(self._link.test_methods(methods, nbytes=nbytes, timeout=timeout))
+        """``on_progress`` runs on the link's event loop thread."""
+        return self._rt.run(self._link.test_methods(methods, nbytes=nbytes, timeout=timeout, on_progress=on_progress))
 
     def top(self, n: int = 5) -> list[MethodSpeed]:
         return self._link.top(n)

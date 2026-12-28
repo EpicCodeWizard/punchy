@@ -14,7 +14,7 @@ When a path drops, traffic moves to the next one without losing data. Every path
 pip install punchy
 ```
 
-Python 3.10 or newer, on Windows, macOS or Linux. punchy depends on `cryptography`, `ifaddr`, `aioquic` (QUIC), `aiortc` (WebRTC) and `zeroconf` (Bonjour), so QUIC, WebRTC and mDNS work out of the box. Optional extras:
+Python 3.10 or newer, on Windows, macOS or Linux. punchy depends on `cryptography`, `ifaddr`, `aioquic` (QUIC), `aiortc` (WebRTC) and `zeroconf` (Bonjour), so QUIC, WebRTC and mDNS work out of the box, plus `rich` for the `punchy` command's live speed test display (the library itself never imports it). Optional extras:
 
 | Extra | Adds |
 |---|---|
@@ -32,7 +32,17 @@ pip install punchy
 punchy chat
 ```
 
-Each side prints an offer string. Paste each into the other terminal, and the link connects. Both sides then run one shared speed test and print the same table of the top 5 methods (latency, throughput, transport) and the method the link picked, and the chat starts (type `/top` to test again).
+Each side prints an offer string. Paste each into the other terminal, and the link connects. Both sides then run one shared speed test and watch it live: a line per method appears as its test starts, with a bar and the bytes sent up, then down, and the lines above update in place until each shows its latency and up and down Mbit/s (or why it failed). Then both print the same table of the top 5 methods (latency, throughput, transport) and the method the link picked, and the chat starts (type `/top` to test again, with the same display). When the output is not a terminal, each method gets a plain line when its test starts and one when it ends:
+
+```text
+speed testing every working method...
+  udp-host       started
+  tcp-host       started
+  udp-host       done     0.21 ms  up  812.3 Mbit/s  down  790.1 Mbit/s
+  tls            started
+  tcp-host       done     0.24 ms  up  655.0 Mbit/s  down  641.8 Mbit/s
+  tls            failed: no echo answer
+```
 
 The same flow in your own code:
 
@@ -47,6 +57,7 @@ async def main():
     remote_offer = input("peer offer: ")
     await link.connect(remote_offer)         # tries every method in parallel; returns as soon as one path works
     report = await link.test_methods()       # speed tests every method; test_methods(methods=[...]) for a subset
+                                             # on_progress=print shows each test as it starts, moves and ends
     print(link.is_connected)                 # True
     for row in link.top(5):                  # top 5: method, latency ms, throughput Mbit/s, transport (udp/tcp)
         print(row)
@@ -174,7 +185,7 @@ Excluded: Bluetooth (BLE GATT, RFCOMM, L2CAP CoC, PAN). punchy is Wi-Fi and IP o
 | `link.on_message(fn)`, `link.on_datagram(fn)` | Callbacks, plain or async (instead of `recv`). |
 | `link.events()` | Async iterator of `path_change`, `disconnect`, `reconnect`, `retest` and `closed`. |
 | `link.on_path_change`, `link.on_disconnect`, `link.on_reconnect` | Callbacks for the same events. |
-| `await link.test_methods(methods=None)` | Speed test, then move to the fastest. Either side may call it, even both at once: the controlling side runs one test and both sides get the same rows, `top()` and active path. Each method is measured in both directions, one at a time, and ranked by the slower one (`up_mbps`, `down_mbps`; `throughput_mbps` is the smaller). With a peer on an older punchy it falls back to measuring the caller's sending direction. |
+| `await link.test_methods(methods=None)` | Speed test, then move to the fastest. Either side may call it, even both at once: the controlling side runs one test and both sides get the same rows, `top()` and active path. Each method is measured in both directions, one at a time, and ranked by the slower one (`up_mbps`, `down_mbps`; `throughput_mbps` is the smaller). With a peer on an older punchy it falls back to measuring the caller's sending direction. `on_progress=fn` calls `fn(punchy.SpeedProgress)` for each method: `start`, then `progress` (`direction` `up` then `down`, `bytes_done` of `bytes_total`, at most every 50 ms), then one `done` (`latency_ms`, `up_mbps`, `down_mbps`, `throughput_mbps`, or `error`). On the side that does not control the test the peer forwards its events (`remote=True`, at most every 200 ms; a peer on punchy 0.2.0 forwards none). |
 | `link.top(n)` | The n fastest working methods now. |
 | `link.is_connected`, `link.path`, `link.paths`, `link.report`, `link.stats` | State and the per-method report (status, connect time, latency, throughput, error). |
 | `link.use_method(name)` | Pin reliable traffic to one method's path. |
@@ -196,7 +207,7 @@ offer = await link.generate_offer()             # bind + gather_local_candidates
 agent.accept(punchy.parse_offer(their_string).data)   # keys and the session, no attempts yet
 result = await agent.try_method("tcp-host")     # one method: status, connect ms, rtt, error
 session = await agent.race(["udp-host", "tls"]) # a chosen set, first path wins
-measured = await agent.speed_test_all()         # [(path, SpeedResult)]
+measured = await agent.speed_test_all(on_progress=print)   # [(path, SpeedResult)], SpeedProgress events as it runs
 ranked = punchy.rank_paths(measured)
 await agent.select_fastest(measured)            # move the link and tell the peer
 session.use_path(ranked[0][0])                  # or migrate by hand
@@ -267,7 +278,7 @@ With a live channel, use `link = await punchy.connect(signaling, **options)`. Ca
 punchy doctor                 # interfaces, NAT type, router support (NAT-PMP, PCP, UPnP), likely methods
 punchy doctor --no-public-stun --json
 punchy methods --catalogue    # every method, and the link-probe catalogue
-punchy chat                   # swap offers by copy-paste, print the top 5 methods and the pick, then chat
+punchy chat                   # swap offers, watch the speed tests live, print the top 5 and the pick, then chat
 punchy rendezvous --port 7600 # signaling server (plus a STUN responder on the same UDP port)
 punchy relay --port 7601      # self-hosted relay for peers that opt in with relays=[...]
 punchy bench                  # loopback benchmark

@@ -41,6 +41,8 @@ dependencies = [
     # aiortc 1.15, the last release for Python 3.10, stalls in the DTLS handshake with pyOpenSSL 26.5
     "pyopenssl<26.5; python_version < '3.11'",
     "zeroconf>=0.130",
+    # the CLI's live speed test display; only the punchy command imports it
+    "rich>=13.3",
 ]
 
 [project.optional-dependencies]

@@ -32,7 +32,7 @@ from .engine import PROTOCOL_VERSION, Agent, make_config
 from .errors import ConnectError, LinkClosed, PunchyError
 from .methods import THIRD_PARTY, MethodResult, method_info
 from .paths import Path
-from .session import LinkStats, PathInfo, Session, SpeedResult, Stream
+from .session import LinkStats, PathInfo, Session, SpeedProgress, SpeedResult, Stream
 from .signaling.base import Signaling
 
 OFFER_PREFIX = "pno1."
@@ -364,6 +364,7 @@ class Link:
         nbytes: int | None = None,
         wait: float = 1.0,
         timeout: float | None = None,
+        on_progress: Callable[[SpeedProgress], Any] | None = None,
     ) -> list[MethodSpeed]:
         """Speed test every working method (or only ``methods``): latency plus throughput.
 
@@ -387,9 +388,35 @@ class Link:
         With a peer running an older punchy, which does not answer the feature query within
         a few seconds, this falls back to the old behaviour: the calling side measures only
         its own sending direction and tells the peer the ranking.
+
+        ``on_progress`` is called with a :class:`SpeedProgress` as each method's test starts
+        (``start``), moves (``progress``: bytes done of the total, up first, then down; at
+        most every 50 ms per method) and ends (``done``: latency, up and down Mbit/s, or the
+        error). Joining a test already running, it first gets the events so far. On the side
+        that does not control the test, the controlling peer forwards its events (at most
+        every 200 ms per method, ``remote`` set, up and down seen from this side); a peer on
+        punchy 0.2.0 or older forwards none, so only the result comes back. The callback runs
+        on the event loop and must not block.
         """
         agent = self.agent
         s = self.session
+        if on_progress is not None:
+            agent.add_progress_listener(on_progress)
+        try:
+            return await self._test_methods(agent, s, methods, nbytes, wait, timeout)
+        finally:
+            if on_progress is not None:
+                agent.remove_progress_listener(on_progress)
+
+    async def _test_methods(
+        self,
+        agent: Agent,
+        s: Session,
+        methods: Iterable[str] | None,
+        nbytes: int | None,
+        wait: float,
+        timeout: float | None,
+    ) -> list[MethodSpeed]:
         want = list(methods) if methods is not None else None
         controlling = agent.keys is not None and agent.keys.controlling
         running = agent._round if controlling else agent._request
