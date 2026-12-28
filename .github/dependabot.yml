@@ -12,6 +12,8 @@ updates:
 
   - package-ecosystem: pip
     directory: /
+    # a library: keep the lower bounds, only widen a range when a new release falls outside it
+    versioning-strategy: increase-if-necessary
     schedule:
       interval: weekly
     commit-message:
