@@ -2,6 +2,12 @@
 
 All notable changes to punchy are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-28
+
+### Fixed
+
+- `punchy chat` on macOS cut a pasted offer short. A terminal in its normal line mode keeps at most 1024 bytes of an unfinished line on macOS (4096 on Linux) and drops the rest, and offers are longer than that. The offer prompt now reads the line in non-canonical mode, with echo, backspace and Ctrl-U handled by punchy, and ignores spaces and line breaks inside the pasted offer.
+
 ## [0.4.0] - 2026-12-28
 
 ### Changed
@@ -93,6 +99,7 @@ Initial release.
 - Optional extras: QUIC, WebRTC, mDNS, Wi-Fi Direct, QR codes and acoustic signaling.
 - Unit tests, a loopback end-to-end test per method, and a benchmark script.
 
+[0.4.1]: https://pypi.org/project/punchy/0.4.1/
 [0.4.0]: https://pypi.org/project/punchy/0.4.0/
 [0.3.3]: https://pypi.org/project/punchy/0.3.3/
 [0.3.2]: https://pypi.org/project/punchy/0.3.2/
