@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import socket
 import sys
 from typing import TYPE_CHECKING, Any, TextIO
@@ -287,6 +288,58 @@ async def speed_report(link: Link, stream: TextIO | None = None) -> list[str]:
     return lines
 
 
+def read_long_line(stream: TextIO | None = None) -> str:
+    """Read one line from the terminal with no length limit.
+
+    A POSIX terminal in its normal (canonical) mode keeps at most MAX_CANON bytes of an unfinished
+    line: 1024 on macOS, 4096 on Linux. Past that it beeps and drops the rest, so a pasted offer
+    longer than that never arrives whole. Here the terminal is switched to non-canonical mode for
+    the one line, and echo and backspace are done by hand. Pipes and Windows read normally.
+    """
+    stream = stream or sys.stdin
+    if sys.platform == "win32" or not stream.isatty():
+        return stream.readline()
+    import termios
+
+    fd = stream.fileno()
+    old = termios.tcgetattr(fd)
+    new = termios.tcgetattr(fd)
+    new[3] &= ~(termios.ICANON | termios.ECHO)
+    new[6][termios.VMIN] = 1
+    new[6][termios.VTIME] = 0
+    out = sys.stdout
+    buf = bytearray()
+    try:
+        termios.tcsetattr(fd, termios.TCSADRAIN, new)
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            for c in chunk:
+                if c in (10, 13):  # Enter
+                    out.write("\n")
+                    out.flush()
+                    return buf.decode(errors="replace") + "\n"
+                if c in (8, 127):  # backspace
+                    if buf:
+                        buf.pop()
+                        out.write("\b \b")
+                elif c == 4:  # Ctrl-D
+                    if not buf:
+                        return ""
+                elif c == 21:  # Ctrl-U clears the line
+                    out.write("\b \b" * len(buf))
+                    buf.clear()
+                elif c >= 32 or c == 9:
+                    buf.append(c)
+                    if c < 128:
+                        out.write(chr(c))
+            out.flush()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    return buf.decode(errors="replace")
+
+
 async def chat(args: argparse.Namespace) -> int:
     """Swap offers by copy-paste, connect, then pipe stdin lines to the peer."""
     from .link import Link
@@ -300,7 +353,7 @@ async def chat(args: argparse.Namespace) -> int:
     _p(offer.to_string())
     _p("\npaste the other side's offer and press Enter:")
     loop = asyncio.get_running_loop()
-    remote = (await loop.run_in_executor(None, sys.stdin.readline)).strip()
+    remote = "".join((await loop.run_in_executor(None, read_long_line)).split())
     await link.connect(remote)
     _p(f"\nconnected; codes {link.sas} (compare with the peer)")
     for line in await speed_report(link):

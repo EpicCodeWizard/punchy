@@ -118,5 +118,5 @@ warn_unused_ignores = false
 files = ["src/punchy"]
 
 [[tool.mypy.overrides]]
-module = ["ifaddr", "aioquic.*", "aiortc.*", "zeroconf.*", "segno.*", "sounddevice", "numpy", "uvloop"]
+module = ["ifaddr", "aioquic.*", "aiortc.*", "zeroconf.*", "segno.*", "rich.*", "sounddevice", "numpy", "uvloop"]
 ignore_missing_imports = true
