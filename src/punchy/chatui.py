@@ -90,6 +90,8 @@ class KeyReader:
             self._run_posix()
 
     def _run_windows(self) -> None:
+        if sys.platform != "win32":
+            return
         import msvcrt
 
         while True:
