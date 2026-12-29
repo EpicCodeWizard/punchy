@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -358,6 +359,15 @@ async def chat(args: argparse.Namespace) -> int:
     _p(f"\nconnected; codes {link.sas} (compare with the peer)")
     for line in await speed_report(link):
         _p(line)
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        from . import chatui
+
+        _p("\nchat started; type /top to test again, Ctrl-C to leave")
+        try:
+            return await chatui.run(link, speed_report)
+        finally:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(link.close(), 2)
     _p("\nchat started; type /top to test again")
 
     async def reader() -> None:

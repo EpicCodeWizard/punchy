@@ -2,6 +2,12 @@
 
 All notable changes to punchy are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.2] - 2026-12-28
+
+### Changed
+
+- `punchy chat` keeps the line you are typing, which starts with `> `, below the chat. Your messages print as `you> ...` and the other side's as `peer> ...`. A message that arrives while you type no longer lands in the middle of your line: your line is erased, the message is printed, and your line comes back below it. Keys are read one at a time, so a chat line has no length limit either. Ctrl-C leaves the chat. Piped input still works line by line.
+
 ## [0.4.1] - 2026-12-28
 
 ### Fixed
@@ -99,6 +105,7 @@ Initial release.
 - Optional extras: QUIC, WebRTC, mDNS, Wi-Fi Direct, QR codes and acoustic signaling.
 - Unit tests, a loopback end-to-end test per method, and a benchmark script.
 
+[0.4.2]: https://pypi.org/project/punchy/0.4.2/
 [0.4.1]: https://pypi.org/project/punchy/0.4.1/
 [0.4.0]: https://pypi.org/project/punchy/0.4.0/
 [0.3.3]: https://pypi.org/project/punchy/0.3.3/
